@@ -6,22 +6,22 @@ Use this log to record every physical measurement, hardware parameter, failure m
 
 ## Session 1 — 2026-11-28 (Pre-Integration Bench: Servos, Limits & USB Webcam)
 
-### 1.1 ESP32 + Servo Calibration (Firmware `Labirinto_ESP32 e0r0`)
+### 1.1 ESP32 + Servo Calibration (Firmware `Labirinto_ESP32 e0r2`)
 *Procedure reference: `firmware/enrico_esp32_e0r0/Design_firmware_e0r0.md` §8*
 
 | Parameter | Servo 0 (X / Pitch side) | Servo 1 (Y / Roll side) | Notes |
 | :--- | :--- | :--- | :--- |
 | Serial Port (COM) | `COM7` (Lorenzo PC) / `COM3` (Enrico PC) | `COM7` (Lorenzo PC) / `COM3` (Enrico PC) | CP210x USB-UART bridge |
-| GPIO Pin Verified | `25` (confirmed X / Servo 0) | `26` (confirmed Y / Servo 1) | Confirmed live with free servos |
-| `NEUTRO_US` (level board) | TBD µs | TBD µs | Measured with spirit level / phone inclinometer. Blocked on `e0r0` by direction-dependent neutral (1.1.1) |
-| `US_PER_GRADO` | ~11.1 µs/deg (est. from ~40–45° / 500 µs) | ~11.1 µs/deg (est. from ~40–45° / 500 µs) | Precision measurement pending |
-| `VERSO` (+1 / -1) | TBD | TBD | Positive = horn tip moves UP |
-| `MIN_US` (safe limit) | TBD µs | TBD µs | Stop at first sign of binding/buzzing, back off 50 µs |
-| `MAX_US` (safe limit) | TBD µs | TBD µs | Stop at first sign of binding/buzzing, back off 50 µs |
-| Safe `TILT_MAX_DEG` | TBD ° | TBD ° | Target: ±6.0° without binding or PSU drop |
-| `--prova` Protocol Check | 7/8 PASS (`e0r0`, step 4 FAIL due to ~40 ms `ledcWrite` stall) | — | Run with servos OFF (SW1 open); see 1.1.1 |
+| GPIO Pin Verified | `25` (confirmed X / Servo 0) | `26` (confirmed Y / Servo 1) | Confirmed live |
+| `NEUTRO_US` (level board) | `1456 µs` | `1558 µs` | Measured on mounted flat platform (`e0r2`) |
+| `US_PER_GRADO` | `11.1 µs/deg` (provisional) | `11.1 µs/deg` (provisional) | From `~45° / 500 µs` sweep |
+| `VERSO` (+1 / -1) | `-1` | `-1` | Increasing µs moves horn tip DOWN |
+| `MIN_US` (safe limit) | `1000 µs` | `1000 µs` | Full `1000–2000 µs` clear of mechanical limits on mounted platform |
+| `MAX_US` (safe limit) | `2000 µs` | `2000 µs` | Full `1000–2000 µs` clear of mechanical limits on mounted platform |
+| Safe `TILT_MAX_DEG` | `6.0°` | `6.0°` | `±6°` requires `~±350 µs` (`[1106..1806]`, `[1208..1908]`), safely inside `[1000..2000]` |
+| `--prova` Protocol Check | **8/8 PASS** (`e0r2`, `COM7`) | — | Run with servos OFF (SW1 open); `e0r0` was 7/8 PASS (see 1.1.1) |
 
-#### 1.1.1 Bench findings — 2026-11-28 (Enrico)
+#### 1.1.1 Bench findings — 2026-11-28 (Enrico, `e0r0` baseline)
 
 **Setup.** `Labirinto_ESP32 e0r0` flashed with arduino-cli 1.2.0, core `esp32:esp32` 3.3.12, board `esp32doit-devkit-v1` (upload hash verified). Servos mounted in their brackets with horns, platform detached so that the horns move freely. Philips 5.5 V / 1.5 A supply through SW1.
 
@@ -39,7 +39,7 @@ Use this log to record every physical measurement, hardware parameter, failure m
 
 **MG945 reference data** (TowerPro product page, https://towerpro.com.tw/product/mg945/, read 2026-11-28): digital, metal gears, dead band width 1 µs, 0.23 s/60° at 4.8 V and 0.2 s/60° at 6.0 V, 4.8–6.6 V, 10 mA idle / 170 mA no-load / 1200 mA stall. No pulse-width range or total travel is given.
 
-**Next.** Measure the real pulse widths at GPIO25/26, then a firmware revision without the ramp in `S` mode and with LEDC written only when the value changes. Repeat the neutral test with direct jumps before calibrating `NEUTRO_US`.
+**Resolution (`e0r2`):** Issue #1 fixed via non-blocking ESP-IDF `driver/ledc.h` (`ledc_set_duty`/`ledc_update_duty`, write-on-change); Issue #2 fixed via direct-step command application in `S` and `T` modes (gentle ramp kept on watchdog only).
 
 #### 1.1.2 Host Integration & ACK Latency Benchmark (Lorenzo, `COM7`, SW1 OPEN)
 Verified `src/actuator.py` (`EnricoESP32Actuator`) against live `Labirinto_ESP32 e0r0` (`gpio=25,26`, `neutro=1500,1500`, `tarato=0`, `ik_ok=1`) at 20 Hz command rate (`50 ms` send interval, servos unpowered). Cross-references Enrico's `exp/2026-11-28-servo-bench` (`f2dad66`) finding that `ledcWrite()` blocks ~40 ms on ESP32 Arduino core 3.3.12 (`board_ms` step deltas observed at `40–80 ms`):
@@ -51,7 +51,18 @@ Verified `src/actuator.py` (`EnricoESP32Actuator`) against live `Labirinto_ESP32
 
 **Live Servo Motion Check (SW1 CLOSED, free horns):**
 - Confirmed `Servo 0 = GPIO25` (X) and `Servo 1 = GPIO26` (Y).
-- Under `e0r0`'s `10 µs/step` ramp, static friction causes breakaway only after ~`150–170 µs` (`~1–2°` initial jump), whereas direct jumps move cleanly and a full `+500 µs` sweep (`1500 -> 2000 µs`) produces `~40–45°` horn rotation (`~11.1 µs/deg`). This confirms PWM scaling is healthy and directly validates Enrico's planned `e0r1` revision (direct step in `S` mode + non-blocking LEDC update).
+- Under `e0r0`'s `10 µs/step` ramp, static friction causes breakaway only after ~`150–170 µs` (`~1–2°` initial jump), whereas direct jumps move cleanly and a full `+500 µs` sweep (`1500 -> 2000 µs`) produces `~40–45°` horn rotation (`~11.1 µs/deg`). This confirms PWM scaling is healthy and directly validates `e0r2`.
+
+#### 1.1.3 Mounted Flat-Platform Tilt & Full `±6.0°` Envelope Verification (`e0r2`, `COM7`, SW1 CLOSED)
+- **`e0r2` SW1-OPEN ACK Benchmark (`N=60` steady / `N=15` stepping @ 20 Hz):** `4.07 ms` steady / `3.86 ms` stepping (`board_ms` deltas `50–52 ms`), **--prova 8/8 PASS**.
+- **`±3.0°` Step + Circular Test (`tools/test_platform_motion.py`, N=314):**
+  - Sign convention confirmed (`Roll+` raises Y side, `Pitch+` lowers X side).
+  - Step transitions showed initial jerk/steppiness, whereas continuous circular motion smoothed out noticeably.
+- **Smooth Cosine-Eased Full `±6.0°` Envelope Test (`tools/test_max_tilt_envelope.py`, 8 extreme poses + 5.0 s circle @ 20 Hz):**
+  - **True `ACK` RTT (`N=474`)**: mean **`4.60 ms`**, std `1.14 ms`, p95 `6.59 ms`, max `11.94 ms`.
+  - **Applied PWM ranges**: Servo 0 (X) `[1114, 1799] µs`, Servo 1 (Y) `[1210, 1908] µs` (well inside `[1000, 2000]`).
+  - **Telemetry flags**: `clip_us=0`, `clip_tilt=0`, `irr=0`, `wd=0` → **`OR-02 / PR-07 ±6.0° Envelope: PASS`**.
+  - *(Note: true level spirit/inclinometer check at `Neutral (0,0)` to be double-checked once board & maze walls are mounted.)*
 
 ### 1.2 Physical Board & Maze Measurements
 | Dimension | Measured Value [mm] | Notes |
