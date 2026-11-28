@@ -1,11 +1,11 @@
 {
   "camera": {
-    "index": 0,
+    "index": 1,
     "width": 1280,
     "height": 720,
     "fps": 30,
     "use_dshow": true,
-    "auto_exposure": false,
+    "auto_exposure": true,
     "exposure": -6.0,
     "camera_matrix": null,
     "dist_coeffs": null

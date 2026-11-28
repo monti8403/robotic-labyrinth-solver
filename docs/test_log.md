@@ -33,9 +33,9 @@ Use this log to record every physical measurement, hardware parameter, failure m
 ### 1.3 USB Webcam Bench Verification
 | Metric | Measured Value | Notes |
 | :--- | :--- | :--- |
-| Camera index & backend | TBD | e.g., index 0, CAP_DSHOW |
-| Resolution & measured FPS | TBD | Target: 1280×720 @ 30 FPS |
-| Visual barrel distortion check | Low / Significant | Check straight board edges; run Zhang calibration if curved |
+| Camera index & backend | Index `1` (external USB), `CAP_DSHOW` | Index `0` is laptop built-in webcam (29.9 FPS). `CAP_MSMF` hangs on Cam 1 -> keep `CAP_DSHOW` |
+| Resolution & measured FPS | `1280×720 @ 20.5 FPS` (dark table) | Re-test under bright overhead lighting (auto-exposure lowers FPS in dark scenes) |
+| Visual barrel distortion check | TBD (pending overhead mount) | Check straight board edges with `calibrate_vision.py` key `g` |
 | Marker HSV range `[H,S,V]` | TBD | Calibrated under lab lighting |
 | Ball HSV range `[H,S,V]` | TBD | Calibrated with real ball or stand-in object |
 
