@@ -11,7 +11,7 @@ Use this log to record every physical measurement, hardware parameter, failure m
 
 | Parameter | Servo 0 (X / Pitch side) | Servo 1 (Y / Roll side) | Notes |
 | :--- | :--- | :--- | :--- |
-| Serial Port (COM) | TBD | TBD | |
+| Serial Port (COM) | `COM7` (Lorenzo PC, CP210x) | `COM7` (Lorenzo PC, CP210x) | |
 | GPIO Pin Verified | 25 (TBD) | 26 (TBD) | Confirm which axis moves |
 | `NEUTRO_US` (level board) | TBD µs | TBD µs | Measured with spirit level / phone inclinometer |
 | `US_PER_GRADO` | TBD µs/deg | TBD µs/deg | Measured with pushrod detached |
@@ -19,7 +19,15 @@ Use this log to record every physical measurement, hardware parameter, failure m
 | `MIN_US` (safe limit) | TBD µs | TBD µs | Stop at first sign of binding/buzzing, back off 50 µs |
 | `MAX_US` (safe limit) | TBD µs | TBD µs | Stop at first sign of binding/buzzing, back off 50 µs |
 | Safe `TILT_MAX_DEG` | TBD ° | TBD ° | Target: ±6.0° without binding or PSU drop |
-| `--prova` Protocol Check | PASS / FAIL | — | Run with servos OFF (SW1 open) |
+| `--prova` Protocol Check | 7/8 PASS (Enrico `f2dad66`, step 4 FAIL due to ~40 ms `ledcWrite` stall) | — | Run with servos OFF (SW1 open) |
+
+#### 1.1.2 Host Integration & ACK Latency Benchmark (Lorenzo, `COM7`, SW1 OPEN)
+Verified `src/actuator.py` (`EnricoESP32Actuator`) against live `Labirinto_ESP32 e0r0` (`gpio=25,26`, `neutro=1500,1500`, `tarato=0`, `ik_ok=1`) at 20 Hz command rate (`50 ms` send interval, servos unpowered). Cross-references Enrico's `exp/2026-11-28-servo-bench` (`f2dad66`) finding that `ledcWrite()` blocks ~40 ms on ESP32 Arduino core 3.3.12 (`board_ms` step deltas observed at `40–80 ms`):
+
+| Phase (`seq` ACK) | N | Mean RTT [ms] | Std [ms] | P95 RTT [ms] | Max RTT [ms] | `board_ms` Delta Range [ms] |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| Steady (`1500, 1500`) | 60 | 62.62 | 11.47 | 80.32 | 82.48 | mean `50.85` (`40–80`) |
+| Ramping (`1500 -> 1520`) | 15 | 65.08 | 11.48 | 82.21 | 83.91 | mean `51.43` (`40–80`) |
 
 ### 1.2 Physical Board & Maze Measurements
 | Dimension | Measured Value [mm] | Notes |

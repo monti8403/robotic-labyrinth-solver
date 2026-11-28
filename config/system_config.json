@@ -67,7 +67,7 @@
   },
   "actuator": {
     "backend": "enrico",
-    "port": "COM3",
+    "port": "COM7",
     "baud": 115200,
     "use_seq_ack": true
   }
