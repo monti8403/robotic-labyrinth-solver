@@ -11,15 +11,15 @@ Use this log to record every physical measurement, hardware parameter, failure m
 
 | Parameter | Servo 0 (X / Pitch side) | Servo 1 (Y / Roll side) | Notes |
 | :--- | :--- | :--- | :--- |
-| Serial Port (COM) | COM3 | COM3 | Enrico's PC (CP210x). Depends on the PC |
-| GPIO Pin Verified | 25 (TBD) | 26 (TBD) | Confirm which axis moves |
-| `NEUTRO_US` (level board) | TBD µs | TBD µs | Measured with spirit level / phone inclinometer. Blocked by direction-dependent neutral, see 1.1.1 |
-| `US_PER_GRADO` | TBD µs/deg | TBD µs/deg | Measured with pushrod detached |
+| Serial Port (COM) | `COM7` (Lorenzo PC) / `COM3` (Enrico PC) | `COM7` (Lorenzo PC) / `COM3` (Enrico PC) | CP210x USB-UART bridge |
+| GPIO Pin Verified | `25` (confirmed X / Servo 0) | `26` (confirmed Y / Servo 1) | Confirmed live with free servos |
+| `NEUTRO_US` (level board) | TBD µs | TBD µs | Measured with spirit level / phone inclinometer. Blocked on `e0r0` by direction-dependent neutral (1.1.1) |
+| `US_PER_GRADO` | ~11.1 µs/deg (est. from ~40–45° / 500 µs) | ~11.1 µs/deg (est. from ~40–45° / 500 µs) | Precision measurement pending |
 | `VERSO` (+1 / -1) | TBD | TBD | Positive = horn tip moves UP |
 | `MIN_US` (safe limit) | TBD µs | TBD µs | Stop at first sign of binding/buzzing, back off 50 µs |
 | `MAX_US` (safe limit) | TBD µs | TBD µs | Stop at first sign of binding/buzzing, back off 50 µs |
 | Safe `TILT_MAX_DEG` | TBD ° | TBD ° | Target: ±6.0° without binding or PSU drop |
-| `--prova` Protocol Check | 7/8 PASS, step 4 FAIL | — | Run with servos OFF (SW1 open). Step 4 fails only because the ramp is slower than specified, see 1.1.1 |
+| `--prova` Protocol Check | 7/8 PASS (`e0r0`, step 4 FAIL due to ~40 ms `ledcWrite` stall) | — | Run with servos OFF (SW1 open); see 1.1.1 |
 
 #### 1.1.1 Bench findings — 2026-11-28 (Enrico)
 
@@ -41,6 +41,18 @@ Use this log to record every physical measurement, hardware parameter, failure m
 
 **Next.** Measure the real pulse widths at GPIO25/26, then a firmware revision without the ramp in `S` mode and with LEDC written only when the value changes. Repeat the neutral test with direct jumps before calibrating `NEUTRO_US`.
 
+#### 1.1.2 Host Integration & ACK Latency Benchmark (Lorenzo, `COM7`, SW1 OPEN)
+Verified `src/actuator.py` (`EnricoESP32Actuator`) against live `Labirinto_ESP32 e0r0` (`gpio=25,26`, `neutro=1500,1500`, `tarato=0`, `ik_ok=1`) at 20 Hz command rate (`50 ms` send interval, servos unpowered). Cross-references Enrico's `exp/2026-11-28-servo-bench` (`f2dad66`) finding that `ledcWrite()` blocks ~40 ms on ESP32 Arduino core 3.3.12 (`board_ms` step deltas observed at `40–80 ms`):
+
+| Phase (`seq` ACK) | N | Mean RTT [ms] | Std [ms] | P95 RTT [ms] | Max RTT [ms] | `board_ms` Delta Range [ms] |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| Steady (`1500, 1500`) | 60 | 62.62 | 11.47 | 80.32 | 82.48 | mean `50.85` (`40–80`) |
+| Ramping (`1500 -> 1520`) | 15 | 65.08 | 11.48 | 82.21 | 83.91 | mean `51.43` (`40–80`) |
+
+**Live Servo Motion Check (SW1 CLOSED, free horns):**
+- Confirmed `Servo 0 = GPIO25` (X) and `Servo 1 = GPIO26` (Y).
+- Under `e0r0`'s `10 µs/step` ramp, static friction causes breakaway only after ~`150–170 µs` (`~1–2°` initial jump), whereas direct jumps move cleanly and a full `+500 µs` sweep (`1500 -> 2000 µs`) produces `~40–45°` horn rotation (`~11.1 µs/deg`). This confirms PWM scaling is healthy and directly validates Enrico's planned `e0r1` revision (direct step in `S` mode + non-blocking LEDC update).
+
 ### 1.2 Physical Board & Maze Measurements
 | Dimension | Measured Value [mm] | Notes |
 | :--- | :--- | :--- |
@@ -53,9 +65,9 @@ Use this log to record every physical measurement, hardware parameter, failure m
 ### 1.3 USB Webcam Bench Verification
 | Metric | Measured Value | Notes |
 | :--- | :--- | :--- |
-| Camera index & backend | Index `1` (external USB), `CAP_DSHOW` | Index `0` is laptop built-in webcam (29.9 FPS). `CAP_MSMF` hangs on Cam 1 -> keep `CAP_DSHOW` |
-| Resolution & measured FPS | `1280×720 @ 20.5 FPS` (dark table) | Re-test under bright overhead lighting (auto-exposure lowers FPS in dark scenes) |
-| Visual barrel distortion check | TBD (pending overhead mount) | Check straight board edges with `calibrate_vision.py` key `g` |
+| Camera model & index | `GENERAL WEBCAM` (`VID_1B3F&PID_2002`), index `1`, `CAP_DSHOW` | Index `0` is laptop built-in webcam (29.9 FPS). `CAP_MSMF` hangs on Cam 1 -> must use `CAP_DSHOW` |
+| Resolution & measured FPS | `1280×720 @ 20.38 FPS` (`N=45`, `bright=139.0`) | Frame interval: mean `48.90 ms`, p95 `60.39 ms`, max `63.86 ms`. Hardware USB cap ~20 Hz (matches 50 ms servo cadence; PID & LPF use real `dt_s`) |
+| Visual barrel distortion check | Very low (straight ceiling edges) | Pure 2D projective homography `H` sufficient; re-verify once mounted over board |
 | Marker HSV range `[H,S,V]` | TBD | Calibrated under lab lighting |
 | Ball HSV range `[H,S,V]` | TBD | Calibrated with real ball or stand-in object |
 
