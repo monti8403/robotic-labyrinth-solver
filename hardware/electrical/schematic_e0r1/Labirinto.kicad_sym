@@ -1,0 +1,147 @@
+(kicad_symbol_lib
+  (version 20241209)
+  (generator "eva_wiring")
+  (symbol "ESP32_DEVKIT_V1_USB"
+    (pin_names
+      (offset 1.0)
+    )
+    (in_bom yes)
+    (on_board no)
+    (property "Reference" "U"
+      (at 0 24 0)
+      (effects
+        (font
+          (size 1.0 1.0)
+        )
+      )
+    )
+    (property "Value" "ESP32_DEVKIT_V1_USB"
+      (at 0 21 0)
+      (effects
+        (font
+          (size 1.0 1.0)
+        )
+      )
+    )
+    (property "Footprint" ""
+      (at 0 0 0)
+      (effects
+        (font
+          (size 1.0 1.0)
+        )
+        (hide yes)
+      )
+    )
+    (property "Datasheet" "https://www.adrirobot.it/modulo-esp32-devkit-v1-con-wifi-e-bluetooth-ble/"
+      (at 0 0 0)
+      (effects
+        (font
+          (size 1.0 1.0)
+        )
+        (hide yes)
+      )
+    )
+    (property "Description" "Scheda completa alimentata via USB; solo pin usati. Identificatori logici, nessun footprint PCB."
+      (at 0 0 0)
+      (effects
+        (font
+          (size 1.0 1.0)
+        )
+        (hide yes)
+      )
+    )
+    (symbol "ESP32_DEVKIT_V1_USB_0_1"
+      (rectangle
+        (start -16.51 20.32)
+        (end 16.51 -20.32)
+        (stroke
+          (width 0.254)
+          (type default)
+        )
+        (fill
+          (type background)
+        )
+      )
+      (text "USB: power + UART"
+        (at 0 12.7 0)
+        (effects
+          (font
+            (size 1.0 1.0)
+          )
+        )
+      )
+      (text "VIN: non collegato"
+        (at 0 -10.16 0)
+        (effects
+          (font
+            (size 1.0 1.0)
+          )
+        )
+      )
+      (text "Interfaccia funzionale"
+        (at 0 -15.24 0)
+        (effects
+          (font
+            (size 0.9 0.9)
+          )
+        )
+      )
+    )
+    (symbol "ESP32_DEVKIT_V1_USB_1_1"
+      (pin output line
+        (at 21.59 5.08 180)
+        (length 5.08)
+        (name "GPIO25"
+          (effects
+            (font
+              (size 1.0 1.0)
+            )
+          )
+        )
+        (number "D25"
+          (effects
+            (font
+              (size 0.8 0.8)
+            )
+          )
+        )
+      )
+      (pin output line
+        (at 21.59 -5.08 180)
+        (length 5.08)
+        (name "GPIO26"
+          (effects
+            (font
+              (size 1.0 1.0)
+            )
+          )
+        )
+        (number "D26"
+          (effects
+            (font
+              (size 0.8 0.8)
+            )
+          )
+        )
+      )
+      (pin power_in line
+        (at 0 -25.4 90)
+        (length 5.08)
+        (name "GND"
+          (effects
+            (font
+              (size 1.0 1.0)
+            )
+          )
+        )
+        (number "GND"
+          (effects
+            (font
+              (size 0.8 0.8)
+            )
+          )
+        )
+      )
+    )
+  )
+)
