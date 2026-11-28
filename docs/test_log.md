@@ -21,6 +21,16 @@ Use this log to record every physical measurement, hardware parameter, failure m
 | Safe `TILT_MAX_DEG` | `6.0°` | `6.0°` | `±6°` requires `~±350 µs` (`[1106..1806]`, `[1208..1908]`), safely inside `[1000..2000]` |
 | `--prova` Protocol Check | **8/8 PASS** (`e0r2`, `COM7`) | — | Run with servos OFF (SW1 open); `ACK` RTT `4.07 ms` steady / `3.86 ms` stepping |
 
+#### 1.1.3 Mounted Flat-Platform Tilt & Full `±6.0°` Envelope Verification (`e0r2`, `COM7`, SW1 CLOSED)
+- **`±3.0°` Step + Circular Test (`tools/test_platform_motion.py`, N=314):**
+  - Sign convention confirmed (`Roll+` raises Y side, `Pitch+` lowers X side).
+  - Step transitions showed initial jerk/steppiness, whereas continuous circular motion smoothed out noticeably.
+- **Smooth Cosine-Eased Full `±6.0°` Envelope Test (`tools/test_max_tilt_envelope.py`, 8 extreme poses + 5.0 s circle @ 20 Hz):**
+  - **True `ACK` RTT (`N=474`)**: mean **`4.60 ms`**, std `1.14 ms`, p95 `6.59 ms`, max `11.94 ms`.
+  - **Applied PWM ranges**: Servo 0 (X) `[1114, 1799] µs`, Servo 1 (Y) `[1210, 1908] µs` (well inside `[1000, 2000]`).
+  - **Telemetry flags**: `clip_us=0`, `clip_tilt=0`, `irr=0`, `wd=0` → **`OR-02 / PR-07 ±6.0° Envelope: PASS`**.
+  - *(Note: true level spirit/inclinometer check at `Neutral (0,0)` to be double-checked once board & maze walls are mounted.)*
+
 ### 1.2 Physical Board & Maze Measurements
 | Dimension | Measured Value [mm] | Notes |
 | :--- | :--- | :--- |

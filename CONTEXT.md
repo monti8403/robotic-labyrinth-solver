@@ -91,7 +91,7 @@ To avoid merge conflicts and silent regressions while working in parallel, edit 
 - **External USB Webcam (`GENERAL WEBCAM`, `VID_1B3F&PID_2002`):**
   - Verified on Lorenzo's PC at **index `1`** under **`CAP_DSHOW`** (`CAP_MSMF` hangs on Windows — do not use).
   - Native `1280×720` measured at **`20.38 FPS`** (`mean 48.90 ms`, `p95 60.39 ms`, `bright 139.0`). Very low barrel distortion observed visually. Matches `50 ms` (`20 Hz`) firmware control cadence; LPF & PID use actual measured `dt_s`.
-- **ESP32 Firmware & Servo Calibration:** **IN PROGRESS (Enrico)** — firmware edits & mechanical limit calibration (`NEUTRO_US`, `US_PER_GRADO`, `VERSO`, `MIN_US`/`MAX_US`, `TILT_MAX_DEG`) ongoing.
+- **ESP32 Firmware & Servo Calibration:** **`e0r2` CALIBRATED & VERIFIED (`COM7`)** — `NEUTRO_US={1456, 1558}`, `VERSO={-1, -1}`, `MIN/MAX=1000..2000 µs`, `TARATURA_MISURATA=true`. `--prova` **8/8 PASS**; true `ACK` RTT `4.60 ms` mean; smooth `±6.0°` full-envelope test (`OR-02 / PR-07`) **PASS** (`[1114..1799]`, `[1210..1908] µs`, zero `clip_us/irr/wd`). *(Pending PR merge from `feat/firmware-e0r2` to `main` and spirit-level check after maze mounting.)*
 - **Physical Board Prep:** Pending matte-black wall tops, 4 blue corner markers (`12×12 mm`), and final ball selection (diameter, color, solid vs hollow).
 
 ---
@@ -110,3 +110,4 @@ To avoid merge conflicts and silent regressions while working in parallel, edit 
 | 2026-11-28 | Lorenzo Montineri | `feat/firmware-e0r2` | Firmware / Tools | Added `firmware/enrico_esp32_e0r2/` (non-blocking ESP-IDF LEDC, direct S/T response + watchdog-only ramp, updated `Cursori_labirinto.py`) and `tools/test_platform_motion.py` (`--max-deg` flat platform bench sweep) | None (preserves Contract A & B `v1.0`) |
 | 2026-11-28 | Lorenzo Montineri | `feat/firmware-e0r2` | Firmware / Bench | Flashed `e0r2` on `COM7` (SW1 open): `--prova` **8/8 PASS**; `ACK` RTT dropped from `62.62–65.08 ms` (`e0r0`) to **`4.07 ms` steady / `3.86 ms` stepping** (`board_ms` deltas `50–52 ms`) | None |
 | 2026-11-28 | Lorenzo Montineri | `feat/firmware-e0r2` | Firmware / Calibration | Recorded mounted flat-platform calibration in `e0r2`: `NEUTRO_US={1456, 1558}`, `VERSO={-1, -1}`, `MIN/MAX=1000..2000 µs` (no mechanical binding), `TARATURA_MISURATA=true` | None (preserves Contract A & B `v1.0`) |
+| 2026-11-28 | Lorenzo Montineri | `feat/firmware-e0r2` | Bench / Validation | Added `tools/test_max_tilt_envelope.py` (cosine-eased 8-pose `±6.0°` + circular test): **PASS** (`N=474`, true `ACK` RTT `4.60 ms` mean / `6.59 ms` p95, servo `us` `[1114..1799]` / `[1210..1908]`, zero flags) | None |
