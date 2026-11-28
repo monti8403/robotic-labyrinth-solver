@@ -92,6 +92,7 @@ To avoid merge conflicts and silent regressions while working in parallel, edit 
   - Verified on Lorenzo's PC at **index `1`** under **`CAP_DSHOW`** (`CAP_MSMF` hangs on Windows — do not use).
   - Native `1280×720` measured at **`20.38 FPS`** (`mean 48.90 ms`, `p95 60.39 ms`, `bright 139.0`). Very low barrel distortion observed visually. Matches `50 ms` (`20 Hz`) firmware control cadence; LPF & PID use actual measured `dt_s`.
 - **ESP32 Firmware & Servo Calibration:** **IN PROGRESS (Enrico)** — firmware edits & mechanical limit calibration (`NEUTRO_US`, `US_PER_GRADO`, `VERSO`, `MIN_US`/`MAX_US`, `TILT_MAX_DEG`) ongoing.
+  - 2026-11-28: `e0r0` flashed and running; `--prova` 7/8 PASS. On core 3.3.12, `ledcWrite` blocks ~40 ms (#1): real step ~40 ms, ramp ~250 µs/s. Neutral depends on approach direction (~100 µs, #2), so `NEUTRO_US` is not calibrated yet. Details in `docs/test_log.md` §1.1.1.
 - **Physical Board Prep:** Pending matte-black wall tops, 4 blue corner markers (`12×12 mm`), and final ball selection (diameter, color, solid vs hollow).
 
 ---
@@ -107,3 +108,4 @@ To avoid merge conflicts and silent regressions while working in parallel, edit 
 | 2026-11-28 | Lorenzo Montineri | `main` (`72ff3b3`) | Repo / Vision | Added `CONTRIBUTING.md` (team Git workflow), set `camera.index=1` (`CAP_DSHOW`) in `config/system_config.json`, pushed repo to GitHub | None |
 | 2026-11-28 | Lorenzo Montineri | `exp/2026-11-28-hardware-bench` (`e0fb7dd`) | Hardware Test | Benchmarked external USB webcam (`GENERAL WEBCAM VID_1B3F&PID_2002`): `1280×720 @ 20.38 FPS`, low visual distortion, `CAP_DSHOW` mandatory | None (recorded in `docs/test_log.md`) |
 | 2026-11-28 | Lorenzo Montineri | `docs/shared-context` | Governance | Added `CONTEXT.md` (shared memory & frozen interface contracts) and `AGENTS.md` (AI assistant instructions) | Frozen Contracts `v1.0` published |
+| 2026-11-28 | Enrico Ganora | `exp/2026-11-28-servo-bench` | Hardware Test / Firmware | Flashed `Labirinto_ESP32 e0r0` and ran `--prova` (7/8 PASS). Measured a ~40 ms blocking `ledcWrite` on core 3.3.12 (#1) and observed a direction-dependent servo neutral of ~100 µs (#2). Added `firmware/enrico_esp32_e0r0/diagnostics/` and filled `docs/test_log.md` §1.1 / §1.1.1. Firmware unchanged | None (a future fix removing the `S` ramp will need Contract A v1.1) |
