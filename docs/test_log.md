@@ -33,9 +33,9 @@ Use this log to record every physical measurement, hardware parameter, failure m
 ### 1.3 USB Webcam Bench Verification
 | Metric | Measured Value | Notes |
 | :--- | :--- | :--- |
-| Camera index & backend | Index `1` (external USB), `CAP_DSHOW` | Index `0` is laptop built-in webcam (29.9 FPS). `CAP_MSMF` hangs on Cam 1 -> keep `CAP_DSHOW` |
-| Resolution & measured FPS | `1280×720 @ 20.5 FPS` (dark table) | Re-test under bright overhead lighting (auto-exposure lowers FPS in dark scenes) |
-| Visual barrel distortion check | TBD (pending overhead mount) | Check straight board edges with `calibrate_vision.py` key `g` |
+| Camera model & index | `GENERAL WEBCAM` (`VID_1B3F&PID_2002`), index `1`, `CAP_DSHOW` | Index `0` is laptop built-in webcam (29.9 FPS). `CAP_MSMF` hangs on Cam 1 -> must use `CAP_DSHOW` |
+| Resolution & measured FPS | `1280×720 @ 20.38 FPS` (`N=45`, `bright=139.0`) | Frame interval: mean `48.90 ms`, p95 `60.39 ms`, max `63.86 ms`. Hardware USB cap ~20 Hz (matches 50 ms servo cadence; PID & LPF use real `dt_s`) |
+| Visual barrel distortion check | Very low (straight ceiling edges) | Pure 2D projective homography `H` sufficient; re-verify once mounted over board |
 | Marker HSV range `[H,S,V]` | TBD | Calibrated under lab lighting |
 | Ball HSV range `[H,S,V]` | TBD | Calibrated with real ball or stand-in object |
 
