@@ -12,9 +12,9 @@ Use this log to record every physical measurement, hardware parameter, failure m
 | Parameter | Servo 0 (X / Pitch side) | Servo 1 (Y / Roll side) | Notes |
 | :--- | :--- | :--- | :--- |
 | Serial Port (COM) | `COM7` (Lorenzo PC, CP210x) | `COM7` (Lorenzo PC, CP210x) | |
-| GPIO Pin Verified | 25 (TBD) | 26 (TBD) | Confirm which axis moves |
+| GPIO Pin Verified | `25` (confirmed X / Servo 0) | `26` (confirmed Y / Servo 1) | Confirmed live with free servos |
 | `NEUTRO_US` (level board) | TBD µs | TBD µs | Measured with spirit level / phone inclinometer |
-| `US_PER_GRADO` | TBD µs/deg | TBD µs/deg | Measured with pushrod detached |
+| `US_PER_GRADO` | ~11.1 µs/deg (est. from ~40–45° / 500 µs) | ~11.1 µs/deg (est. from ~40–45° / 500 µs) | Precision measurement pending |
 | `VERSO` (+1 / -1) | TBD | TBD | Positive = horn tip moves UP |
 | `MIN_US` (safe limit) | TBD µs | TBD µs | Stop at first sign of binding/buzzing, back off 50 µs |
 | `MAX_US` (safe limit) | TBD µs | TBD µs | Stop at first sign of binding/buzzing, back off 50 µs |
@@ -28,6 +28,10 @@ Verified `src/actuator.py` (`EnricoESP32Actuator`) against live `Labirinto_ESP32
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
 | Steady (`1500, 1500`) | 60 | 62.62 | 11.47 | 80.32 | 82.48 | mean `50.85` (`40–80`) |
 | Ramping (`1500 -> 1520`) | 15 | 65.08 | 11.48 | 82.21 | 83.91 | mean `51.43` (`40–80`) |
+
+**Live Servo Motion Check (SW1 CLOSED, free horns):**
+- Confirmed `Servo 0 = GPIO25` (X) and `Servo 1 = GPIO26` (Y).
+- Under `e0r0`'s `10 µs/step` ramp, static friction causes breakaway only after ~`150–170 µs` (`~1–2°` initial jump), whereas direct jumps move cleanly and a full `+500 µs` sweep (`1500 -> 2000 µs`) produces `~40–45°` horn rotation (`~11.1 µs/deg`). This confirms PWM scaling is healthy and directly validates Enrico's planned `e0r1` revision (direct step in `S` mode + non-blocking LEDC update).
 
 ### 1.2 Physical Board & Maze Measurements
 | Dimension | Measured Value [mm] | Notes |
