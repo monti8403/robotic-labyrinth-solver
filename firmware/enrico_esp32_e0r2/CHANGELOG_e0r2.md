@@ -14,3 +14,16 @@
    - Updated placeholder from `10.0` to `11.1 µs/deg` (consistent with `~45°` sweep per `+500 µs` measured on bench); `TARATURA_MISURATA` remains `false` until mounted platform calibration (`NEUTRO_US`, `VERSO`, `MIN_US`, `MAX_US`) is completed.
 4. **Updated Bench Tool (`Cursori_labirinto.py`):**
    - Default port set to `COM7` and `--prova` Step 4 updated to validate immediate `ACK` + direct jump behavior.
+
+## Bench Verification (`COM7`, SW1 OPEN)
+- **`Cursori_labirinto.py --prova COM7`:** **8/8 PASS** (`PROVA OK: tutti i passi PASS`).
+- **`EnricoESP32Actuator` Real `ACK <seq>` Latency (`115200 8N1`, 20 Hz command cadence):**
+
+| Firmware | Phase | N | Mean RTT [ms] | Std [ms] | P95 RTT [ms] | Max RTT [ms] | `board_ms` Delta [ms] |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| `e0r0` | Steady (`1500, 1500`) | 60 | 62.62 | 11.47 | 80.32 | 82.48 | 40–80 |
+| `e0r0` | Ramping (`1500 -> 1520`) | 15 | 65.08 | 11.48 | 82.21 | 83.91 | 40–80 |
+| **`e0r2`** | **Steady (`1500, 1500`)** | **60** | **4.07** | **1.35** | **5.05** | **10.93** | **50–52** |
+| **`e0r2`** | **Stepping (`1500 <-> 1520`)** | **15** | **3.86** | **0.69** | **4.90** | **5.03** | **50–52** |
+
+Result: End-to-end serial + ESP32 LEDC update latency dropped by **~16×** (from `65.08 ms` down to **`3.86 ms`**), completely eliminating the `~40 ms` `ledcWrite` stall.
