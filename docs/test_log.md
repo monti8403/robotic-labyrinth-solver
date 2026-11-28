@@ -11,15 +11,35 @@ Use this log to record every physical measurement, hardware parameter, failure m
 
 | Parameter | Servo 0 (X / Pitch side) | Servo 1 (Y / Roll side) | Notes |
 | :--- | :--- | :--- | :--- |
-| Serial Port (COM) | TBD | TBD | |
+| Serial Port (COM) | COM3 | COM3 | Enrico's PC (CP210x). Depends on the PC |
 | GPIO Pin Verified | 25 (TBD) | 26 (TBD) | Confirm which axis moves |
-| `NEUTRO_US` (level board) | TBD µs | TBD µs | Measured with spirit level / phone inclinometer |
+| `NEUTRO_US` (level board) | TBD µs | TBD µs | Measured with spirit level / phone inclinometer. Blocked by direction-dependent neutral, see 1.1.1 |
 | `US_PER_GRADO` | TBD µs/deg | TBD µs/deg | Measured with pushrod detached |
 | `VERSO` (+1 / -1) | TBD | TBD | Positive = horn tip moves UP |
 | `MIN_US` (safe limit) | TBD µs | TBD µs | Stop at first sign of binding/buzzing, back off 50 µs |
 | `MAX_US` (safe limit) | TBD µs | TBD µs | Stop at first sign of binding/buzzing, back off 50 µs |
 | Safe `TILT_MAX_DEG` | TBD ° | TBD ° | Target: ±6.0° without binding or PSU drop |
-| `--prova` Protocol Check | PASS / FAIL | — | Run with servos OFF (SW1 open) |
+| `--prova` Protocol Check | 7/8 PASS, step 4 FAIL | — | Run with servos OFF (SW1 open). Step 4 fails only because the ramp is slower than specified, see 1.1.1 |
+
+#### 1.1.1 Bench findings — 2026-11-28 (Enrico)
+
+**Setup.** `Labirinto_ESP32 e0r0` flashed with arduino-cli 1.2.0, core `esp32:esp32` 3.3.12, board `esp32doit-devkit-v1` (upload hash verified). Servos mounted in their brackets with horns, platform detached so that the horns move freely. Philips 5.5 V / 1.5 A supply through SW1.
+
+**Protocol check (servos OFF).** Steps 1–3 and 5–8 PASS (boot stopped, `ERR FERMO`, `OK A`, `ERR NOCAL`, malformed lines rejected, watchdog, `OK P`). Step 4 FAIL: after 1.5 s of `S 2500 1500 7` the last `TEL` reports `us=1850,1500` instead of `2000,1500`.
+
+**`ledcWrite` blocks ~40 ms (measured, issue #1).** With `firmware/enrico_esp32_e0r0/diagnostics/Misura_ledcWrite/Misura_ledcWrite.ino`, the first `ledcWrite()` of each pair takes 39 889–40 024 µs and the second one 5 µs. This holds for every configuration tried: both pin orders, channels 0/1, 2/4 and 8/9 (low-speed group). Consequences measured on `e0r0` with `diagnostics/misura_rampa.py` (PC timestamps, ~16 ms Windows granularity):
+
+| Quantity | Specified | Measured |
+| :--- | ---: | ---: |
+| Control step | 20 ms | ~40 ms (inferred: +30 µs per `TEL` with 10 µs/step) |
+| `TEL` period | 100 ms | ~120 ms (22 intervals over 2.64 s) |
+| Ramp speed | 500 µs/s | ~250 µs/s (1520 → 2000 µs in 1.92 s) |
+
+**Direction-dependent neutral (observed, issue #2).** With the same command (`TEL us=1500,1500`), coming from 2000 µs the horn reaches the centre, while coming from 1000 µs it stops about 100 µs short. Same behaviour on both servos. This was observed by eye and not instrumented; its size in degrees is unknown because `US_PER_GRADO` is not measured yet. The holding buzz at rest is expected for a digital servo.
+
+**MG945 reference data** (TowerPro product page, https://towerpro.com.tw/product/mg945/, read 2026-11-28): digital, metal gears, dead band width 1 µs, 0.23 s/60° at 4.8 V and 0.2 s/60° at 6.0 V, 4.8–6.6 V, 10 mA idle / 170 mA no-load / 1200 mA stall. No pulse-width range or total travel is given.
+
+**Next.** Measure the real pulse widths at GPIO25/26, then a firmware revision without the ramp in `S` mode and with LEDC written only when the value changes. Repeat the neutral test with direct jumps before calibrating `NEUTRO_US`.
 
 ### 1.2 Physical Board & Maze Measurements
 | Dimension | Measured Value [mm] | Notes |
