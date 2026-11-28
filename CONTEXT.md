@@ -1,0 +1,109 @@
+# Project Shared Context & Living Memory (`CONTEXT.md`)
+
+> **Single Source of Truth** for all 6 CDIO team members **and any AI coding assistants** working on this repository.  
+> **Rule:** Before making changes, read Sections 2–4 below. After completing any meaningful work, append a row to **Section 6 (Decision & Change Log)** and update **Section 5 (Hardware Status)** if physical measurements changed.
+
+---
+
+## 1. Project Identity & Delivery 3 Requirements
+- **Project:** Autonomous Modular Robotic Labyrinth Solver (2-DOF Tilting Platform)
+- **Course:** *Visión por Computador* — Máster Universitario en Automática y Robótica (ETSII – UPM)
+- **Professor:** Dr. Ramón A. Suárez Fernández
+- **Primary Course Textbook:** Richard Szeliski, *Computer Vision: Algorithms and Applications*, 2nd ed., Springer, 2022 (`http://szeliski.org/Book/`)
+- **Delivery 3 ("Documentación final. Defensa y evaluación") Mandatory Rules:**
+  - Strict **English PDF** report + **technical demonstration videos** + **oral defense**.
+  - **Zero fabricated estimates or unverified citations**: Every latency number, accuracy figure, and PID plot must come from real experimental runs logged in `logs/` and summarized in `docs/test_log.md`.
+  - Must include **real experimental validation**, **generalization across modular maze layouts**, and an explicit **State-of-the-Art (SotA) comparison** (see `docs/references_and_sota.md`).
+
+---
+
+## 2. Locked-In Architectural Decisions & Professor Feedback (Post-Delivery 2)
+
+1. **Corner Fiducials (No ArUco):** Professor explicitly stated ArUco + color fallback is overkill. We use **only 4 identical matte colored corner markers** (recommended: bright blue `12×12 mm` squares/circles inset cleanly at the 4 corners), detected via HSV + spatial moments and ordered geometrically `[TL, TR, BR, BL]` to compute a static 2D projective homography `H` via DLT (`cv2.getPerspectiveTransform`, Szeliski Ch. 2.1 & 8.1, Hartley & Zisserman Ch. 4). A manual 4-click fallback exists in `tools/calibrate_vision.py` (`m`) solely for pre-marker bench tests.
+2. **Lens Distortion:** Initial bench inspection of the external USB webcam (`GENERAL WEBCAM`) showed negligible radial barrel distortion; pure 2D projective homography `H` is used. Optional Zhang undistortion hooks remain supported in `src/vision.py` if ever needed.
+3. **Maze Wall Segmentation:** Top edges of maze walls will be colored **matte black** against the light beige MDF board floor, enabling automatic binarization via **Otsu's method** (Otsu 1979; directly taught in lectures) + morphological closing (Szeliski Ch. 3.3).
+4. **Safety Inflation & Cost-Weighted A\* (Fixing D2 Eq. 5):**
+   - Obstacle dilation (`R_ball + safety_margin`) runs at **full rectified resolution (`500×500 px`, `0.4 mm/px`)** before downsampling to a **`100×100` (`2 mm/cell`)** occupancy grid + exact Euclidean Distance Transform (`cv2.distanceTransform`, Felzenszwalb & Huttenlocher 2012, Szeliski Ch. 3.3).
+   - Wall-clearance penalty is strictly non-negative and accumulated **inside `g(n)`** (`g(n) = g(p) + d(p,n) + w_dist / (1 + D(n))`), keeping Euclidean heuristic `h(n)` strictly admissible (Hart, Nilsson & Raphael 1968).
+5. **Ball Tracking & Low-Pass Filtering:** HSV gating (supports red Hue wrap-around `h_low > h_high`) + morphological open/close + area/circularity filter + spatial moments (`cv2.moments`). Position/velocity filtered via a **1st-order digital IIR low-pass filter (EMA)** parameterized by physical cutoff frequency `f_c` (`alpha = 2*pi*f_c*dt / (1 + 2*pi*f_c*dt)`, Åström & Hägglund 2006; Oppenheim & Schafer 2010 — correcting D2's misattribution to Hu 1962).
+6. **Actuation Abstraction (`src/actuator.py`):** Decoupled `Actuator` interface supporting:
+   - `enrico` (active bench backend: `firmware/enrico_esp32_e0r0/Labirinto_ESP32.ino`, onboard closed-form IK + ramp + watchdog + `ACK <seq>` latency measurement),
+   - `zephyr` (adapter ready if team switches to Manuel's ESP32 Zephyr + PCA9685 firmware),
+   - `mock` (`--dry-run` without hardware).
+
+---
+
+## 3. Team Ownership Map & Parallel Work Boundaries
+
+To avoid merge conflicts and silent regressions while working in parallel, edit **only** your owned paths on a dedicated branch (`feat/`, `fix/`, `exp/`, `docs/`):
+
+| Team Member | CDIO Role | Primary Owned Paths | Cross-Review Required When... |
+| :--- | :--- | :--- | :--- |
+| **Lorenzo Montineri** | Software, Vision & Logic Manager | `src/`, `tools/`, `config/system_config.json`, `docs/references_and_sota.md` | Serial protocol, axis signs, or IK constants change |
+| **Enrico Ganora** | Technical Project Manager (Hardware & Bench FW) | `firmware/enrico_esp32_e0r0/`, mechanical/electrical calibration constants | Changing serial commands, `CFG`/`TEL` fields, or kinematic geometry |
+| **Manuel Sánchez Monge** | Firmware & Actuation Manager | `firmware/zephyr_pca9685/` (when added), `src/actuator.py` (`ZephyrPCA9685Actuator`) | Updating Zephyr shell commands or servo pulse/angle calibration |
+| **Krystian Adrian Maron** | Testing & Validation Manager | `docs/test_log.md`, experimental benchmarks & validation scripts | Recording hardware measurements, friction/overshoot tests |
+| **Pietro Gaidano** | Documentation Manager | `docs/`, `README.md`, Delivery 3 report & demo videos | Syncing finalized measurements & references into D3 PDF |
+| **Edgar Jimenez Tapia** | Project Manager | `docs/` (Actas, Gantt, hours audit), PR coordination | Milestone sign-offs and `main` release tagging |
+
+---
+
+## 4. Frozen Interface Contracts (`v1.0`)
+
+> **CRITICAL RULE:** Any modification to Contracts A, B, or C below is a **breaking interface change**. The author **MUST**:
+> 1. Increment the contract version (e.g., `v1.0 -> v1.1`),
+> 2. Open a Pull Request (never push directly to `main`),
+> 3. Explicitly notify the dependent subsystem owner (Lorenzo ↔ Enrico/Manuel) and update `Section 6`.
+
+### Contract A — Serial Protocol (`Enrico ESP32 e0r0`, `115200 8N1`, ASCII `\n`-terminated)
+- **PC → ESP32:**
+  - `?` → Request configuration (`CFG ...`)
+  - `A` → Enable PWM starting at neutral (`OK A`)
+  - `P` → Disable PWM, GPIO LOW (`OK P`)
+  - `S <us0> <us1> [seq]` → Raw microsecond servo targets (clipped to `[MIN_US, MAX_US]`, ramped)
+  - `T <roll_deg> <pitch_deg> [seq]` → Platform tilt targets in degrees (onboard IK + `±TILT_MAX_DEG` clamp + `[MIN_US, MAX_US]` clamp; refused with `ERR NOCAL` if `tarato=0`)
+- **ESP32 → PC:**
+  - `READY Labirinto_ESP32 <ver>`, `IK ok` / `IK FAIL ...`
+  - `CFG ver=... gpio=... neutro=n0,n1 min=m0,m1 max=M0,M1 uspg=... verso=... tilt_max=... rampa=... wd_ms=500 tarato=0|1 ik_ok=0|1`
+  - `TEL arm=1 modo=N|S|T rich=... us=... th=... clip_us=... clip_tilt=... irr=... wd=...` (~10 Hz)
+  - `ACK <seq> <t_ms>` (emitted when command with `[seq]` is first written to LEDC — used by `src/logger.py` for real end-to-end latency profiling)
+  - `WD` (500 ms watchdog triggered → ramps back to neutral), `OK ...`, `ERR <reason>`
+- **Safety Invariants:** Board boots **STOPPED** (no PWM). Watchdog timeout = `500 ms`. Physical power cut remains hardware switch **SW1**.
+
+*(Alternative Backend — Zephyr/PCA9685: `115200 8N1`, `servo all <a0> <a1> <a2> <a3>\n` and `servo centerall\n`, with host-side IK in `src/actuator.py`.)*
+
+### Contract B — Coordinate Frames, Signs & CAD Kinematics (`Design_e1r0`)
+- **Rectified Vision Frame (`src/vision.py`):** `500×500 px` canvas representing `board_mm × board_mm` (default `200×200 mm`, `0.4 mm/px`). Origin `(0, 0)` at Top-Left marker (`TL`), `+X` right, `+Y` down.
+- **Physical Platform & Servo Frame (`Labirinto_ESP32.ino`):**
+  - `Servo 0` = `+X` side (`GPIO25`), `Servo 1` = `+Y` side (`GPIO26`).
+  - `roll > 0` raises `+Y` edge; `pitch > 0` lowers `+X` edge.
+  - Mapping between image `(ux, uy)` and physical `(roll, pitch)` is configurable without code edits via `control.invert_x`, `control.invert_y`, `control.swap_xy` in `config/system_config.json`.
+- **Provisional CAD IK Geometry [mm] (must stay identical between `Labirinto_ESP32.ino` and `src/actuator.py:closed_form_ik_deg`):**
+  `Z_ASSE_INF=-18`, `DIST_ASSI=36`, `R_ATTACCO=100`, `Z_ATTACCO=18`, `R_ALBERO=80`, `Z_ALBERO=-21`, `BRACCETTO=20`, `ASTA=57`.
+
+### Contract C — Runtime Configuration (`config/system_config.json`)
+- All hardware indices, HSV thresholds, physical board/ball dimensions, PID gains, LPF cutoff `f_c`, and serial settings live in `config/system_config.json` (parsed by `src/config.py`). Never hardcode bench-calibrated values in Python source files.
+
+---
+
+## 5. Current System & Hardware Bench Status
+- **Software Pipeline (`src/`, `tools/`):** Implemented & unit-tested offline (`tools/run_unit_tests.py` PASS; `Cursori_labirinto.py --autotest` PASS).
+- **External USB Webcam (`GENERAL WEBCAM`, `VID_1B3F&PID_2002`):**
+  - Verified on Lorenzo's PC at **index `1`** under **`CAP_DSHOW`** (`CAP_MSMF` hangs on Windows — do not use).
+  - Native `1280×720` measured at **`20.38 FPS`** (`mean 48.90 ms`, `p95 60.39 ms`, `bright 139.0`). Very low barrel distortion observed visually. Matches `50 ms` (`20 Hz`) firmware control cadence; LPF & PID use actual measured `dt_s`.
+- **ESP32 Firmware & Servo Calibration:** **IN PROGRESS (Enrico)** — firmware edits & mechanical limit calibration (`NEUTRO_US`, `US_PER_GRADO`, `VERSO`, `MIN_US`/`MAX_US`, `TILT_MAX_DEG`) ongoing.
+- **Physical Board Prep:** Pending matte-black wall tops, 4 blue corner markers (`12×12 mm`), and final ball selection (diameter, color, solid vs hollow).
+
+---
+
+## 6. Append-Only Team Decision & Change Log
+
+> **Copy this row template for every significant commit/PR:**  
+> `| YYYY-MM-DD | Your Name | branch-name | Area | What you changed / measured | None / Contract X v1.x |`
+
+| Date | Author | Branch | Area | Summary of Changes / Measurements | Interface Impact |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 2026-11-28 | Lorenzo Montineri | `main` (`019d716`) | Software / Docs | Initialized modular repo (`src/`, `tools/`, `config/`, `docs/`), copied Enrico's `Labirinto_ESP32 e0r0`, verified all primary academic & SotA references (`docs/references_and_sota.md`), fixed D2 Eq. (5) A\* cost in `g(n)` and LPF `f_c` formulation; all unit tests PASS | Established Contracts A, B, C (`v1.0`) |
+| 2026-11-28 | Lorenzo Montineri | `main` (`72ff3b3`) | Repo / Vision | Added `CONTRIBUTING.md` (team Git workflow), set `camera.index=1` (`CAP_DSHOW`) in `config/system_config.json`, pushed repo to GitHub | None |
+| 2026-11-28 | Lorenzo Montineri | `exp/2026-11-28-hardware-bench` (`e0fb7dd`) | Hardware Test | Benchmarked external USB webcam (`GENERAL WEBCAM VID_1B3F&PID_2002`): `1280×720 @ 20.38 FPS`, low visual distortion, `CAP_DSHOW` mandatory | None (recorded in `docs/test_log.md`) |
+| 2026-11-28 | Lorenzo Montineri | `docs/shared-context` | Governance | Added `CONTEXT.md` (shared memory & frozen interface contracts) and `AGENTS.md` (AI assistant instructions) | Frozen Contracts `v1.0` published |
