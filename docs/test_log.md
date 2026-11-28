@@ -6,20 +6,20 @@ Use this log to record every physical measurement, hardware parameter, failure m
 
 ## Session 1 — 2026-11-28 (Pre-Integration Bench: Servos, Limits & USB Webcam)
 
-### 1.1 ESP32 + Servo Calibration (Firmware `Labirinto_ESP32 e0r0`)
+### 1.1 ESP32 + Servo Calibration (Firmware `Labirinto_ESP32 e0r2`)
 *Procedure reference: `firmware/enrico_esp32_e0r0/Design_firmware_e0r0.md` §8*
 
 | Parameter | Servo 0 (X / Pitch side) | Servo 1 (Y / Roll side) | Notes |
 | :--- | :--- | :--- | :--- |
-| Serial Port (COM) | TBD | TBD | |
-| GPIO Pin Verified | 25 (TBD) | 26 (TBD) | Confirm which axis moves |
-| `NEUTRO_US` (level board) | TBD µs | TBD µs | Measured with spirit level / phone inclinometer |
-| `US_PER_GRADO` | TBD µs/deg | TBD µs/deg | Measured with pushrod detached |
-| `VERSO` (+1 / -1) | TBD | TBD | Positive = horn tip moves UP |
-| `MIN_US` (safe limit) | TBD µs | TBD µs | Stop at first sign of binding/buzzing, back off 50 µs |
-| `MAX_US` (safe limit) | TBD µs | TBD µs | Stop at first sign of binding/buzzing, back off 50 µs |
-| Safe `TILT_MAX_DEG` | TBD ° | TBD ° | Target: ±6.0° without binding or PSU drop |
-| `--prova` Protocol Check | PASS / FAIL | — | Run with servos OFF (SW1 open) |
+| Serial Port (COM) | `COM7` (Lorenzo PC, CP210x) | `COM7` (Lorenzo PC, CP210x) | |
+| GPIO Pin Verified | `25` (confirmed X / Servo 0) | `26` (confirmed Y / Roll side) | Confirmed live |
+| `NEUTRO_US` (level board) | `1456 µs` | `1558 µs` | Measured on mounted flat platform |
+| `US_PER_GRADO` | `11.1 µs/deg` (provisional) | `11.1 µs/deg` (provisional) | From `~45° / 500 µs` sweep |
+| `VERSO` (+1 / -1) | `-1` | `-1` | Increasing µs moves horn tip DOWN |
+| `MIN_US` (safe limit) | `1000 µs` | `1000 µs` | Full `1000–2000 µs` clear of mechanical limits on mounted platform |
+| `MAX_US` (safe limit) | `2000 µs` | `2000 µs` | Full `1000–2000 µs` clear of mechanical limits on mounted platform |
+| Safe `TILT_MAX_DEG` | `6.0°` | `6.0°` | `±6°` requires `~±350 µs` (`[1106..1806]`, `[1208..1908]`), safely inside `[1000..2000]` |
+| `--prova` Protocol Check | **8/8 PASS** (`e0r2`, `COM7`) | — | Run with servos OFF (SW1 open); `ACK` RTT `4.07 ms` steady / `3.86 ms` stepping |
 
 ### 1.2 Physical Board & Maze Measurements
 | Dimension | Measured Value [mm] | Notes |

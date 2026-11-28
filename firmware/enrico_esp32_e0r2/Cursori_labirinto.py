@@ -352,6 +352,12 @@ def gui(porta):
     import tkinter as tk
     root = tk.Tk()
     App(root, porta)
+    root.update_idletasks()
+    root.geometry("+120+120")
+    root.deiconify()
+    root.lift()
+    root.attributes("-topmost", True)
+    root.after(800, lambda: root.attributes("-topmost", False))
     root.mainloop()
 
 

@@ -38,15 +38,15 @@
 #define VERSIONE_FW "e0r2"
 
 constexpr uint8_t  GPIO_SERVO[2]   = {25, 26};       // confermato: 25=X (Servo 0), 26=Y (Servo 1)
-constexpr int32_t  NEUTRO_US[2]    = {1500, 1500};   // passo 1: piano in bolla (theta = 0)
-constexpr int32_t  MIN_US[2]       = {1000, 1000};   // passo 3, con margine
-constexpr int32_t  MAX_US[2]       = {2000, 2000};   // passo 3, con margine
-constexpr double   US_PER_GRADO[2] = {11.1, 11.1};   // stima da sweep ~45 deg / 500 us; passo 2 per misura esatta
-constexpr int8_t   VERSO[2]        = {1, 1};         // +1 / -1, passo 2
+constexpr int32_t  NEUTRO_US[2]    = {1456, 1558};   // misurato su tavola montata in bolla (passo 1)
+constexpr int32_t  MIN_US[2]       = {1000, 1000};   // escursione 1000..2000 verificata senza urti meccanici (passo 3)
+constexpr int32_t  MAX_US[2]       = {2000, 2000};   // escursione 1000..2000 verificata senza urti meccanici (passo 3)
+constexpr double   US_PER_GRADO[2] = {11.1, 11.1};   // stima da sweep ~45 deg / 500 us
+constexpr int8_t   VERSO[2]        = {-1, -1};       // misurato: aumentando i us il braccetto scende (-1)
 constexpr double   TILT_MAX_DEG    = 6.0;            // passo 4 (geometria attuale: ~7-8 gradi)
 constexpr int32_t  RAMPA_US_PER_PASSO = 10;          // usato SOLO al rientro watchdog (10 us / 20 ms = 500 us/s)
 constexpr uint32_t WATCHDOG_MS     = 500;            // piano D1
-constexpr bool     TARATURA_MISURATA = false;        // true solo dopo aver misurato neutro/verso/limiti sulla tavola
+constexpr bool     TARATURA_MISURATA = true;         // abilitato dopo taratura su tavola montata
 
 // Geometria della cinematica inversa [mm], provvisoria (Contract B v1.0).
 // Origine a meta' tra gli assi dello snodo, z verso l'alto.
