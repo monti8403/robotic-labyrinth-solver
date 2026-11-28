@@ -2,6 +2,8 @@
 
 This repository follows a structured, professional Git workflow for our 6-member CDIO team (*Visión por Computador*, ETSII – UPM).
 
+> **Mandatory Before Starting Work:** Read [`CONTEXT.md`](./CONTEXT.md) (shared project memory, frozen interface contracts, ownership map, and change log). If you use an AI coding assistant, ensure it reads [`AGENTS.md`](./AGENTS.md) and updates `CONTEXT.md` §6.
+
 ## 1. Branching Strategy
 - **`main`**: Always stable, tested, and ready for laboratory demonstration or Delivery 3 archival. Never push untested breaking code directly to `main`.
 - **Feature / Subsystem branches**: Create short-lived branches from `main` using descriptive prefixes:
