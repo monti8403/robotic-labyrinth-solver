@@ -1,0 +1,89 @@
+"""Real experimental CSV latency and closed-loop telemetry profiler for Delivery 3."""
+
+from __future__ import annotations
+
+import csv
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List
+
+import numpy as np
+
+
+CSV_COLUMNS = [
+    "t_s",
+    "dt_ms",
+    "t_capture_ms",
+    "t_rectify_ms",
+    "t_ball_ms",
+    "t_filter_ms",
+    "t_control_ms",
+    "t_uart_write_ms",
+    "t_total_pc_ms",
+    "uart_ack_rtt_ms",
+    "ball_found",
+    "x_raw_mm",
+    "y_raw_mm",
+    "x_filt_mm",
+    "y_filt_mm",
+    "vx_mm_s",
+    "vy_mm_s",
+    "wp_idx",
+    "wp_x_mm",
+    "wp_y_mm",
+    "roll_cmd_deg",
+    "pitch_cmd_deg",
+    "failsafe",
+]
+
+
+class RunLogger:
+    def __init__(self, logs_dir: Path | str, prefix: str = "run") -> None:
+        self.logs_dir = Path(logs_dir)
+        self.logs_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.csv_path = self.logs_dir / f"{prefix}_{stamp}.csv"
+        self._fp = self.csv_path.open("w", newline="", encoding="utf-8")
+        self._writer = csv.DictWriter(self._fp, fieldnames=CSV_COLUMNS)
+        self._writer.writeheader()
+        self._samples: Dict[str, List[float]] = {
+            k: []
+            for k in (
+                "dt_ms",
+                "t_capture_ms",
+                "t_rectify_ms",
+                "t_ball_ms",
+                "t_filter_ms",
+                "t_control_ms",
+                "t_uart_write_ms",
+                "t_total_pc_ms",
+                "uart_ack_rtt_ms",
+            )
+        }
+
+    def log(self, row: Dict[str, float | int]) -> None:
+        self._writer.writerow(row)
+        for k in self._samples:
+            val = row.get(k, -1.0)
+            if isinstance(val, (int, float)) and val >= 0.0:
+                self._samples[k].append(float(val))
+
+    def close_and_summarize(self) -> str:
+        self._fp.close()
+        lines = [f"\n=== Experimental Latency Benchmark ({self.csv_path.name}) ==="]
+        lines.append(f"{'Stage':<20} {'N':>6} {'Mean [ms]':>10} {'Std [ms]':>10} {'P95 [ms]':>10} {'Max [ms]':>10}")
+        lines.append("-" * 70)
+        for k, vals in self._samples.items():
+            if not vals:
+                continue
+            arr = np.asarray(vals, dtype=np.float64)
+            lines.append(
+                f"{k:<20} {len(arr):>6} {arr.mean():>10.2f} {arr.std():>10.2f} "
+                f"{np.percentile(arr, 95):>10.2f} {arr.max():>10.2f}"
+            )
+        if self._samples["dt_ms"]:
+            fps = 1000.0 / float(np.mean(self._samples["dt_ms"]))
+            lines.append(f"Effective Measured FPS: {fps:.2f} Hz")
+        summary = "\n".join(lines)
+        print(summary)
+        return summary

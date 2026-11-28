@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Runtime logs & temporary captures (keep directory via .gitkeep)
+logs/*.csv
+logs/*.png
+logs/*.avi
+logs/*.mp4
+!logs/.gitkeep

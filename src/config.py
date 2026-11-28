@@ -1,0 +1,139 @@
+"""Configuration dataclasses and JSON persistence."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import List, Optional
+
+
+DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent / "config" / "system_config.json"
+
+
+@dataclass
+class CameraConfig:
+    index: int = 0
+    width: int = 1280
+    height: int = 720
+    fps: int = 30
+    use_dshow: bool = True
+    auto_exposure: bool = False
+    exposure: float = -6.0
+    camera_matrix: Optional[List[List[float]]] = None
+    dist_coeffs: Optional[List[float]] = None
+
+
+@dataclass
+class BoardConfig:
+    board_mm: float = 200.0
+    rectified_px: int = 500
+    manual_corners_px: Optional[List[List[float]]] = None
+    cached_homography: Optional[List[List[float]]] = None
+
+    @property
+    def mm_per_px(self) -> float:
+        return self.board_mm / float(self.rectified_px)
+
+    @property
+    def px_per_mm(self) -> float:
+        return float(self.rectified_px) / self.board_mm
+
+
+@dataclass
+class HSVRangeConfig:
+    h_low: int = 95
+    h_high: int = 130
+    s_low: int = 100
+    s_high: int = 255
+    v_low: int = 70
+    v_high: int = 255
+    min_area_px: int = 60
+    max_area_px: int = 15000
+    min_circularity: float = 0.45
+
+
+@dataclass
+class MazeConfig:
+    wall_mode: str = "otsu"  # "otsu" | "manual_thresh"
+    manual_gray_thresh: int = 95
+    morph_close_px: int = 5
+    ball_radius_mm: float = 8.0
+    safety_margin_mm: float = 1.0
+    grid_size: int = 100
+
+
+@dataclass
+class FilterConfig:
+    lpf_cutoff_hz: float = 4.5
+
+
+@dataclass
+class PlannerConfig:
+    edt_weight: float = 3.0
+    los_min_clearance_mm: float = 2.0
+    acceptance_radius_mm: float = 8.0
+    goal_xy_mm: List[float] = field(default_factory=lambda: [180.0, 180.0])
+
+
+@dataclass
+class ControlConfig:
+    kp: float = 0.18
+    ki: float = 0.01
+    kd: float = 0.12
+    tilt_max_deg: float = 6.0
+    integral_limit: float = 25.0
+    invert_x: bool = False
+    invert_y: bool = False
+    swap_xy: bool = False
+    failsafe_timeout_ms: float = 500.0
+
+
+@dataclass
+class ActuatorConfig:
+    backend: str = "enrico"  # "enrico" | "zephyr" | "mock"
+    port: str = "COM3"
+    baud: int = 115200
+    use_seq_ack: bool = True
+
+
+@dataclass
+class SystemConfig:
+    camera: CameraConfig = field(default_factory=CameraConfig)
+    board: BoardConfig = field(default_factory=BoardConfig)
+    marker_hsv: HSVRangeConfig = field(default_factory=HSVRangeConfig)
+    ball_hsv: HSVRangeConfig = field(
+        default_factory=lambda: HSVRangeConfig(
+            h_low=165, h_high=12, s_low=110, s_high=255, v_low=70, v_high=255, min_area_px=80, max_area_px=6000
+        )
+    )
+    maze: MazeConfig = field(default_factory=MazeConfig)
+    filter: FilterConfig = field(default_factory=FilterConfig)
+    planner: PlannerConfig = field(default_factory=PlannerConfig)
+    control: ControlConfig = field(default_factory=ControlConfig)
+    actuator: ActuatorConfig = field(default_factory=ActuatorConfig)
+
+    @classmethod
+    def load(cls, path: Path | str = DEFAULT_CONFIG_PATH) -> "SystemConfig":
+        p = Path(path)
+        if not p.exists():
+            cfg = cls()
+            cfg.save(p)
+            return cfg
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        return cls(
+            camera=CameraConfig(**raw.get("camera", {})),
+            board=BoardConfig(**raw.get("board", {})),
+            marker_hsv=HSVRangeConfig(**raw.get("marker_hsv", {})),
+            ball_hsv=HSVRangeConfig(**raw.get("ball_hsv", {})),
+            maze=MazeConfig(**raw.get("maze", {})),
+            filter=FilterConfig(**raw.get("filter", {})),
+            planner=PlannerConfig(**raw.get("planner", {})),
+            control=ControlConfig(**raw.get("control", {})),
+            actuator=ActuatorConfig(**raw.get("actuator", {})),
+        )
+
+    def save(self, path: Path | str = DEFAULT_CONFIG_PATH) -> None:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")

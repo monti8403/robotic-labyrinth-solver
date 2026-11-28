@@ -1,0 +1,265 @@
+"""Classical Computer Vision pipeline aligned with Szeliski (2022) and the UPM course:
+- Optional radial undistortion (if camera_matrix/dist_coeffs calibrated)
+- Planar homography from 4 colored corner markers (DLT via cv2.getPerspectiveTransform)
+- Automatic Otsu maze wall segmentation + full-res morphological dilation + exact EDT
+- HSV + morphological gating + spatial moments sub-pixel ball tracking
+- 1st-order digital low-pass filter (EMA) parameterized by physical cutoff frequency f_c
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Optional, Tuple
+
+import cv2
+import numpy as np
+
+from .config import HSVRangeConfig, SystemConfig
+
+
+def order_corners_tl_tr_br_bl(pts: np.ndarray) -> np.ndarray:
+    """Deterministically order 4 coplanar points as [Top-Left, Top-Right, Bottom-Right, Bottom-Left]."""
+    pts = np.asarray(pts, dtype=np.float32).reshape(4, 2)
+    s = pts.sum(axis=1)
+    diff = pts[:, 0] - pts[:, 1]
+    tl = pts[np.argmin(s)]
+    br = pts[np.argmax(s)]
+    tr = pts[np.argmax(diff)]
+    bl = pts[np.argmin(diff)]
+    return np.array([tl, tr, br, bl], dtype=np.float32)
+
+
+def hsv_mask(hsv_img: np.ndarray, cfg: HSVRangeConfig) -> np.ndarray:
+    """Apply HSV double-thresholding, supporting Hue wrap-around (e.g. red where h_low > h_high)."""
+    if cfg.h_low <= cfg.h_high:
+        lower = np.array([cfg.h_low, cfg.s_low, cfg.v_low], dtype=np.uint8)
+        upper = np.array([cfg.h_high, cfg.s_high, cfg.v_high], dtype=np.uint8)
+        return cv2.inRange(hsv_img, lower, upper)
+    lower1 = np.array([cfg.h_low, cfg.s_low, cfg.v_low], dtype=np.uint8)
+    upper1 = np.array([180, cfg.s_high, cfg.v_high], dtype=np.uint8)
+    lower2 = np.array([0, cfg.s_low, cfg.v_low], dtype=np.uint8)
+    upper2 = np.array([cfg.h_high, cfg.s_high, cfg.v_high], dtype=np.uint8)
+    return cv2.bitwise_or(cv2.inRange(hsv_img, lower1, upper1), cv2.inRange(hsv_img, lower2, upper2))
+
+
+class FirstOrderLowPassFilter:
+    """1st-order recursive IIR low-pass filter (EMA) derived via backward-Euler
+    discretization of G(s) = 1 / (1 + tau*s), with tau = 1 / (2*pi*f_c).
+
+    Reference: Astrom & Hagglund (2006), Oppenheim & Schafer (2010).
+    """
+
+    def __init__(self, cutoff_hz: float = 4.5) -> None:
+        self.cutoff_hz = max(0.1, float(cutoff_hz))
+        self._pos: Optional[Tuple[float, float]] = None
+
+    def reset(self) -> None:
+        self._pos = None
+
+    def update(self, x_mm: float, y_mm: float, dt_s: float) -> Tuple[float, float, float, float]:
+        """Return (x_filt, y_filt, vx_mm_s, vy_mm_s)."""
+        if self._pos is None or dt_s <= 1e-6:
+            self._pos = (x_mm, y_mm)
+            return x_mm, y_mm, 0.0, 0.0
+
+        omega_dt = 2.0 * math.pi * self.cutoff_hz * dt_s
+        alpha = omega_dt / (1.0 + omega_dt)
+
+        prev_x, prev_y = self._pos
+        fx = alpha * x_mm + (1.0 - alpha) * prev_x
+        fy = alpha * y_mm + (1.0 - alpha) * prev_y
+        vx = (fx - prev_x) / dt_s
+        vy = (fy - prev_y) / dt_s
+        self._pos = (fx, fy)
+        return fx, fy, vx, vy
+
+
+@dataclass
+class BallDetection:
+    found: bool
+    x_px: float = 0.0
+    y_px: float = 0.0
+    x_mm: float = 0.0
+    y_mm: float = 0.0
+    area_px: float = 0.0
+    circularity: float = 0.0
+
+
+@dataclass
+class MazeMap:
+    walls_bin_px: np.ndarray        # 500x500 uint8 (255 = wall, 0 = free)
+    inflated_bin_px: np.ndarray     # 500x500 uint8 (255 = inflated obstacle, 0 = free)
+    occupancy_grid: np.ndarray      # NxN uint8 (1 = obstacle, 0 = free)
+    edt_mm_grid: np.ndarray         # NxN float32 (distance to nearest inflated obstacle in mm)
+    otsu_threshold: float
+
+
+class VisionPipeline:
+    """End-to-end classical CV front-end for board rectification, maze parsing, and ball tracking."""
+
+    def __init__(self, cfg: SystemConfig) -> None:
+        self.cfg = cfg
+        self.H: Optional[np.ndarray] = None
+        if cfg.board.cached_homography is not None:
+            self.H = np.asarray(cfg.board.cached_homography, dtype=np.float64).reshape(3, 3)
+
+        self._map1: Optional[np.ndarray] = None
+        self._map2: Optional[np.ndarray] = None
+        if cfg.camera.camera_matrix is not None and cfg.camera.dist_coeffs is not None:
+            K = np.asarray(cfg.camera.camera_matrix, dtype=np.float64)
+            dist = np.asarray(cfg.camera.dist_coeffs, dtype=np.float64)
+            w, h = cfg.camera.width, cfg.camera.height
+            new_K, _ = cv2.getOptimalNewCameraMatrix(K, dist, (w, h), 0, (w, h))
+            self._map1, self._map2 = cv2.initUndistortRectifyMap(K, dist, None, new_K, (w, h), cv2.CV_16SC2)
+
+        self._kernel_3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        self._kernel_5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+
+    def undistort(self, frame_bgr: np.ndarray) -> np.ndarray:
+        if self._map1 is not None and self._map2 is not None:
+            return cv2.remap(frame_bgr, self._map1, self._map2, cv2.INTER_LINEAR)
+        return frame_bgr
+
+    def detect_colored_markers(self, frame_bgr: np.ndarray) -> Tuple[Optional[np.ndarray], np.ndarray]:
+        """Detect the 4 colored corner markers using HSV segmentation + spatial moments.
+        Returns (ordered_4x2_corners_or_None, binary_mask).
+        """
+        blurred = cv2.GaussianBlur(frame_bgr, (5, 5), 0)
+        hsv = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
+        mask = hsv_mask(hsv, self.cfg.marker_hsv)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self._kernel_3)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self._kernel_5)
+
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        candidates = []
+        for cnt in contours:
+            area = cv2.contourArea(cnt)
+            if self.cfg.marker_hsv.min_area_px <= area <= self.cfg.marker_hsv.max_area_px:
+                M = cv2.moments(cnt)
+                if M["m00"] > 0:
+                    cx = M["m10"] / M["m00"]
+                    cy = M["m01"] / M["m00"]
+                    candidates.append((area, cx, cy))
+
+        if len(candidates) < 4:
+            return None, mask
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        top4 = np.array([[c[1], c[2]] for c in candidates[:4]], dtype=np.float32)
+        return order_corners_tl_tr_br_bl(top4), mask
+
+    def compute_homography(self, corners_px: np.ndarray) -> np.ndarray:
+        """Compute static 3x3 planar homography H mapping 4 corners to the rectified square canvas."""
+        src = order_corners_tl_tr_br_bl(corners_px)
+        size = float(self.cfg.board.rectified_px - 1)
+        dst = np.array([[0.0, 0.0], [size, 0.0], [size, size], [0.0, size]], dtype=np.float32)
+        self.H = cv2.getPerspectiveTransform(src, dst)
+        self.cfg.board.cached_homography = self.H.tolist()
+        return self.H
+
+    def rectify(self, frame_bgr: np.ndarray) -> np.ndarray:
+        if self.H is None:
+            raise RuntimeError("Homography H is not calibrated yet.")
+        sz = self.cfg.board.rectified_px
+        return cv2.warpPerspective(frame_bgr, self.H, (sz, sz))
+
+    def segment_maze(self, rectified_bgr: np.ndarray, mask_out_ball: bool = True) -> MazeMap:
+        """Extract binary maze walls (Otsu or manual grayscale threshold), dilate at full
+        500x500 px resolution by R_ball + safety_margin, downsample to grid_size x grid_size,
+        and compute exact Euclidean Distance Transform in mm.
+        """
+        gray = cv2.cvtColor(rectified_bgr, cv2.COLOR_BGR2GRAY)
+        blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+
+        if self.cfg.maze.wall_mode == "otsu":
+            otsu_val, walls_bin = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+        else:
+            otsu_val = float(self.cfg.maze.manual_gray_thresh)
+            _, walls_bin = cv2.threshold(blurred, self.cfg.maze.manual_gray_thresh, 255, cv2.THRESH_BINARY_INV)
+
+        # Optionally exclude colored ball & corner markers so they are never treated as walls
+        hsv = cv2.cvtColor(rectified_bgr, cv2.COLOR_BGR2HSV)
+        marker_m = hsv_mask(hsv, self.cfg.marker_hsv)
+        walls_bin = cv2.bitwise_and(walls_bin, cv2.bitwise_not(marker_m))
+        if mask_out_ball:
+            ball_m = hsv_mask(hsv, self.cfg.ball_hsv)
+            ball_m = cv2.dilate(ball_m, self._kernel_5, iterations=2)
+            walls_bin = cv2.bitwise_and(walls_bin, cv2.bitwise_not(ball_m))
+
+        # Morphological closing to bridge micro-gaps in wall tops (Szeliski Ch. 3.3)
+        k_close = max(3, self.cfg.maze.morph_close_px | 1)
+        close_se = cv2.getStructuringElement(cv2.MORPH_RECT, (k_close, k_close))
+        walls_bin = cv2.morphologyEx(walls_bin, cv2.MORPH_CLOSE, close_se)
+        walls_bin = cv2.morphologyEx(walls_bin, cv2.MORPH_OPEN, self._kernel_3)
+
+        # Full-resolution morphological inflation by R_ball + safety_margin
+        inflate_mm = self.cfg.maze.ball_radius_mm + self.cfg.maze.safety_margin_mm
+        radius_px = max(1, int(round(inflate_mm * self.cfg.board.px_per_mm)))
+        se_size = 2 * radius_px + 1
+        safety_se = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (se_size, se_size))
+        inflated_px = cv2.dilate(walls_bin, safety_se)
+
+        # Exact Euclidean Distance Transform at full resolution (free space = 255)
+        free_px = cv2.bitwise_not(inflated_px)
+        edt_px = cv2.distanceTransform(free_px, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+        edt_mm_full = edt_px * self.cfg.board.mm_per_px
+
+        # Downsample cleanly to grid_size x grid_size (e.g., 100x100 = 2.0 mm/cell)
+        g = self.cfg.maze.grid_size
+        occ_resized = cv2.resize(inflated_px, (g, g), interpolation=cv2.INTER_AREA)
+        occupancy_grid = (occ_resized > 127).astype(np.uint8)
+        edt_mm_grid = cv2.resize(edt_mm_full, (g, g), interpolation=cv2.INTER_AREA).astype(np.float32)
+        edt_mm_grid[occupancy_grid == 1] = 0.0
+
+        return MazeMap(
+            walls_bin_px=walls_bin,
+            inflated_bin_px=inflated_px,
+            occupancy_grid=occupancy_grid,
+            edt_mm_grid=edt_mm_grid,
+            otsu_threshold=float(otsu_val),
+        )
+
+    def detect_ball(self, rectified_bgr: np.ndarray) -> Tuple[BallDetection, np.ndarray]:
+        """Segment the rolling sphere in HSV space and extract sub-pixel centroid via cv2.moments."""
+        blurred = cv2.GaussianBlur(rectified_bgr, (5, 5), 0)
+        hsv = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
+        mask = hsv_mask(hsv, self.cfg.ball_hsv)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self._kernel_3)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self._kernel_5)
+
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        best: Optional[BallDetection] = None
+        best_score = -1.0
+
+        for cnt in contours:
+            area = cv2.contourArea(cnt)
+            if not (self.cfg.ball_hsv.min_area_px <= area <= self.cfg.ball_hsv.max_area_px):
+                continue
+            perim = cv2.arcLength(cnt, True)
+            if perim <= 1e-6:
+                continue
+            circularity = (4.0 * math.pi * area) / (perim * perim)
+            if circularity < self.cfg.ball_hsv.min_circularity:
+                continue
+            M = cv2.moments(cnt)
+            if M["m00"] <= 0:
+                continue
+            cx = M["m10"] / M["m00"]
+            cy = M["m01"] / M["m00"]
+            score = area * circularity
+            if score > best_score:
+                best_score = score
+                best = BallDetection(
+                    found=True,
+                    x_px=cx,
+                    y_px=cy,
+                    x_mm=cx * self.cfg.board.mm_per_px,
+                    y_mm=cy * self.cfg.board.mm_per_px,
+                    area_px=area,
+                    circularity=circularity,
+                )
+
+        if best is None:
+            return BallDetection(found=False), mask
+        return best, mask

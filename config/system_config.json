@@ -1,0 +1,74 @@
+{
+  "camera": {
+    "index": 0,
+    "width": 1280,
+    "height": 720,
+    "fps": 30,
+    "use_dshow": true,
+    "auto_exposure": false,
+    "exposure": -6.0,
+    "camera_matrix": null,
+    "dist_coeffs": null
+  },
+  "board": {
+    "board_mm": 200.0,
+    "rectified_px": 500,
+    "manual_corners_px": null,
+    "cached_homography": null
+  },
+  "marker_hsv": {
+    "h_low": 95,
+    "h_high": 130,
+    "s_low": 100,
+    "s_high": 255,
+    "v_low": 70,
+    "v_high": 255,
+    "min_area_px": 60,
+    "max_area_px": 15000
+  },
+  "ball_hsv": {
+    "h_low": 165,
+    "h_high": 12,
+    "s_low": 110,
+    "s_high": 255,
+    "v_low": 70,
+    "v_high": 255,
+    "min_area_px": 80,
+    "max_area_px": 6000,
+    "min_circularity": 0.45
+  },
+  "maze": {
+    "wall_mode": "otsu",
+    "manual_gray_thresh": 95,
+    "morph_close_px": 5,
+    "ball_radius_mm": 8.0,
+    "safety_margin_mm": 1.0,
+    "grid_size": 100
+  },
+  "filter": {
+    "lpf_cutoff_hz": 4.5
+  },
+  "planner": {
+    "edt_weight": 3.0,
+    "los_min_clearance_mm": 2.0,
+    "acceptance_radius_mm": 8.0,
+    "goal_xy_mm": [180.0, 180.0]
+  },
+  "control": {
+    "kp": 0.18,
+    "ki": 0.01,
+    "kd": 0.12,
+    "tilt_max_deg": 6.0,
+    "integral_limit": 25.0,
+    "invert_x": false,
+    "invert_y": false,
+    "swap_xy": false,
+    "failsafe_timeout_ms": 500.0
+  },
+  "actuator": {
+    "backend": "enrico",
+    "port": "COM3",
+    "baud": 115200,
+    "use_seq_ack": true
+  }
+}
