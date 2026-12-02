@@ -28,10 +28,13 @@ def open_camera(cfg: SystemConfig, camera_override: Optional[int] = None) -> cv2
     idx = cfg.camera.index if camera_override is None else camera_override
     api = cv2.CAP_DSHOW if cfg.camera.use_dshow else cv2.CAP_ANY
     cap = cv2.VideoCapture(idx, api)
-    if not cap.isOpened():
+    if not cap.isOpened() and not cfg.camera.use_dshow:
         cap = cv2.VideoCapture(idx)
     if not cap.isOpened():
-        raise RuntimeError(f"Could not open webcam at index {idx}")
+        raise RuntimeError(
+            f"Could not open webcam at index {idx} (use_dshow={cfg.camera.use_dshow}). "
+            "Check USB connection and close other camera apps."
+        )
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, cfg.camera.width)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, cfg.camera.height)
     cap.set(cv2.CAP_PROP_FPS, cfg.camera.fps)
@@ -41,6 +44,20 @@ def open_camera(cfg: SystemConfig, camera_override: Optional[int] = None) -> cv2
     return cap
 
 
+def is_in_geofence(
+    x_mm: float,
+    y_mm: float,
+    width_mm: float,
+    margin_mm: float,
+    height_mm: Optional[float] = None,
+) -> bool:
+    """Return True if (x_mm, y_mm) is strictly inside the safe border margin."""
+    if margin_mm <= 0.0:
+        return True
+    h_mm = width_mm if height_mm is None else height_mm
+    return (margin_mm <= x_mm <= (width_mm - margin_mm)) and (margin_mm <= y_mm <= (h_mm - margin_mm))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Autonomous Robotic Labyrinth Solver (Closed-Loop)")
     parser.add_argument("--config", type=str, default=str(DEFAULT_CONFIG_PATH))
@@ -48,6 +65,17 @@ def main() -> None:
     parser.add_argument("--backend", type=str, default=None, choices=["enrico", "zephyr", "mock"])
     parser.add_argument("--port", type=str, default=None)
     parser.add_argument("--dry-run", action="store_true", help="Force MockActuator (no serial hardware)")
+    parser.add_argument(
+        "--open-plate",
+        action="store_true",
+        help="Ignore maze walls for blank-sheet PID verification (M3)",
+    )
+    parser.add_argument(
+        "--geofence-mm",
+        type=float,
+        default=None,
+        help="Geofence border margin in mm (0 disables; defaults to config in --open-plate, 5.0 in maze mode)",
+    )
     args = parser.parse_args()
 
     cfg = SystemConfig.load(args.config)
@@ -73,17 +101,33 @@ def main() -> None:
 
     maze_map: Optional[MazeMap] = None
     plan: Optional[PlanResult] = None
-    armed = False
+    pwm_active = False
+    control_active = False
     show_edt = False
+    geofence_mm = (
+        float(args.geofence_mm)
+        if args.geofence_mm is not None
+        else (cfg.control.geofence_margin_mm if args.open_plate else 5.0)
+    )
+    geofence_enabled = geofence_mm > 0.0
     last_ball_seen_t = time.perf_counter()
     seq_counter = 0
-    goal_mm: Tuple[float, float] = (float(cfg.planner.goal_xy_mm[0]), float(cfg.planner.goal_xy_mm[1]))
+    if args.open_plate:
+        goal_mm: Tuple[float, float] = (cfg.board.width_mm * 0.5, cfg.board.height_mm * 0.5)
+    else:
+        goal_mm = (float(cfg.planner.goal_xy_mm[0]), float(cfg.planner.goal_xy_mm[1]))
     clicked_goal_mm: Optional[Tuple[float, float]] = None
 
     def on_mouse(event: int, x: int, y: int, _flags: int, _param: object) -> None:
         nonlocal clicked_goal_mm
         if event == cv2.EVENT_LBUTTONDOWN:
-            clicked_goal_mm = (x * cfg.board.mm_per_px, y * cfg.board.mm_per_px)
+            gx_mm = x * cfg.board.mm_per_px
+            gy_mm = y * cfg.board.mm_per_px
+            if args.open_plate and geofence_enabled and geofence_mm > 0.0:
+                m = geofence_mm
+                gx_mm = max(m, min(cfg.board.width_mm - m, gx_mm))
+                gy_mm = max(m, min(cfg.board.height_mm - m, gy_mm))
+            clicked_goal_mm = (gx_mm, gy_mm)
 
     win_name = "Labyrinth Solver - Rectified Closed-Loop"
     cv2.namedWindow(win_name)
@@ -98,8 +142,9 @@ def main() -> None:
         "  m     : Segment maze (Otsu) + compute EDT + replan A*\n"
         "  Click : Set Goal position & replan A*\n"
         "  e     : Toggle EDT heatmap overlay\n"
-        "  r     : ARM / DISARM closed-loop servo control\n"
-        "  SPACE : EMERGENCY STOP (disarm & stop PWM)\n"
+        "  g     : Toggle geofence ON/OFF\n"
+        "  r     : ARM / PAUSE closed-loop PID (keeps PWM ON at level trim)\n"
+        "  d/SPC : STOP PWM (emergency stop / disarm servos)\n"
         "  q/ESC : Quit & print experimental latency benchmark\n"
     )
 
@@ -136,10 +181,10 @@ def main() -> None:
             rect = vision.rectify(frame)
             t2 = time.perf_counter()
 
-            # Segment maze automatically once upon first rectified frame
-            if maze_map is None:
+            # Segment maze automatically once upon first rectified frame (unless --open-plate)
+            if not args.open_plate and maze_map is None:
                 maze_map = vision.segment_maze(rect, mask_out_ball=True)
-                print(f"[INFO] Maze segmented (Otsu={maze_map.otsu_threshold:.1f}).")
+                print(f"[INFO] Maze segmented (mode={cfg.maze.wall_mode}, Otsu={maze_map.otsu_threshold:.1f}).")
 
             det, _ = vision.detect_ball(rect)
             t3 = time.perf_counter()
@@ -160,42 +205,62 @@ def main() -> None:
                 clicked_goal_mm = None
                 plan = None
 
-            if plan is None and maze_map is not None and det.found:
-                t_plan0 = time.perf_counter()
-                plan = plan_centerline_astar(
-                    maze_map.occupancy_grid,
-                    maze_map.edt_mm_grid,
-                    start_mm=(fx, fy),
-                    goal_mm=goal_mm,
-                    board_mm=cfg.board.board_mm,
-                    edt_weight=cfg.planner.edt_weight,
-                    los_min_clearance_mm=cfg.planner.los_min_clearance_mm,
-                )
-                plan_ms = (time.perf_counter() - t_plan0) * 1000.0
-                if plan.success:
-                    wp_mgr.set_waypoints(plan.waypoints_mm)
-                    print(
-                        f"[INFO] A* solved in {plan_ms:.2f} ms "
-                        f"({plan.expanded_nodes} nodes, {len(plan.waypoints_mm)} waypoints)."
+            if plan is None and det.found:
+                if args.open_plate:
+                    plan = PlanResult(
+                        success=True,
+                        path_cells=[],
+                        waypoints_mm=[(fx, fy), goal_mm],
+                        expanded_nodes=0,
                     )
-                else:
-                    print(f"[WARN] A* found no path to goal {goal_mm} ({plan_ms:.2f} ms).")
+                    wp_mgr.set_waypoints(plan.waypoints_mm)
+                    print(f"[INFO] Open-plate target set to ({goal_mm[0]:.1f}, {goal_mm[1]:.1f}) mm.")
+                elif maze_map is not None:
+                    t_plan0 = time.perf_counter()
+                    plan = plan_centerline_astar(
+                        maze_map.occupancy_grid,
+                        maze_map.edt_mm_grid,
+                        start_mm=(fx, fy),
+                        goal_mm=goal_mm,
+                        board_mm=cfg.board.width_mm,
+                        edt_weight=cfg.planner.edt_weight,
+                        los_min_clearance_mm=cfg.planner.los_min_clearance_mm,
+                    )
+                    plan_ms = (time.perf_counter() - t_plan0) * 1000.0
+                    if plan.success:
+                        wp_mgr.set_waypoints(plan.waypoints_mm)
+                        print(
+                            f"[INFO] A* solved in {plan_ms:.2f} ms "
+                            f"({plan.expanded_nodes} nodes, {len(plan.waypoints_mm)} waypoints)."
+                        )
+                    else:
+                        print(f"[WARN] A* found no path to goal {goal_mm} ({plan_ms:.2f} ms).")
 
-            # Failsafe & PID regulation
+            # Failsafe, geofence & PID regulation
             failsafe = 0
-            roll_cmd, pitch_cmd = 0.0, 0.0
+            geofence_tripped = False
+            roll_cmd, pitch_cmd = pid.neutral_tilt()
             active_wp = wp_mgr.active_waypoint
             lost_ms = (t4 - last_ball_seen_t) * 1000.0
+            active_margin = geofence_mm if geofence_enabled else 0.0
+            in_safe_zone = (not det.found) or is_in_geofence(
+                fx, fy, cfg.board.width_mm, active_margin, cfg.board.height_mm
+            )
 
             if lost_ms > cfg.control.failsafe_timeout_ms:
                 failsafe = 1
                 pid.reset()
                 lpf.reset()
-                roll_cmd, pitch_cmd = 0.0, 0.0
+                roll_cmd, pitch_cmd = pid.neutral_tilt()
+            elif not in_safe_zone:
+                failsafe = 1
+                geofence_tripped = True
+                pid.reset()
+                roll_cmd, pitch_cmd = pid.neutral_tilt()
             elif det.found and active_wp is not None:
                 active_wp = wp_mgr.update(fx, fy)
-                if wp_mgr.goal_reached:
-                    roll_cmd, pitch_cmd = 0.0, 0.0
+                if wp_mgr.goal_reached and not args.open_plate:
+                    roll_cmd, pitch_cmd = pid.neutral_tilt()
                 elif active_wp is not None:
                     out = pid.update(active_wp, (fx, fy), (vx, vy), dt_s)
                     roll_cmd, pitch_cmd = out.roll_deg, out.pitch_deg
@@ -203,13 +268,14 @@ def main() -> None:
 
             # Actuator transmission
             ack_rtt_ms = -1.0
-            if armed:
+            if pwm_active:
                 seq = None
                 if cfg.actuator.use_seq_ack:
                     seq_counter += 1
                     seq = seq_counter
-                if failsafe or wp_mgr.goal_reached:
-                    actuator.center()
+                if (not control_active) or failsafe or (wp_mgr.goal_reached and not args.open_plate):
+                    neutral_r, neutral_p = pid.neutral_tilt()
+                    actuator.send_tilt(neutral_r, neutral_p, seq=seq)
                 else:
                     actuator.send_tilt(roll_cmd, pitch_cmd, seq=seq)
                 ack = actuator.poll_ack()
@@ -251,7 +317,7 @@ def main() -> None:
             if show_edt and maze_map is not None:
                 edt_norm = cv2.normalize(maze_map.edt_mm_grid, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
                 edt_color = cv2.applyColorMap(
-                    cv2.resize(edt_norm, (cfg.board.rectified_px, cfg.board.rectified_px)), cv2.COLORMAP_VIRIDIS
+                    cv2.resize(edt_norm, (cfg.board.rectified_w_px, cfg.board.rectified_h_px)), cv2.COLORMAP_VIRIDIS
                 )
                 hud = cv2.addWeighted(hud, 0.55, edt_color, 0.45, 0)
             elif maze_map is not None:
@@ -260,6 +326,15 @@ def main() -> None:
                 hud = cv2.addWeighted(hud, 0.85, wall_tint, 0.35, 0)
 
             ppm = cfg.board.px_per_mm
+            if geofence_enabled and geofence_mm > 0.0:
+                gm_px = int(round(geofence_mm * ppm))
+                cv2.rectangle(
+                    hud,
+                    (gm_px, gm_px),
+                    (cfg.board.rectified_w_px - 1 - gm_px, cfg.board.rectified_h_px - 1 - gm_px),
+                    (0, 200, 255),
+                    1,
+                )
             if plan is not None and plan.success:
                 pts_px = [(int(round(wx * ppm)), int(round(wy * ppm))) for wx, wy in plan.waypoints_mm]
                 for p1, p2 in zip(pts_px[:-1], pts_px[1:]):
@@ -278,10 +353,17 @@ def main() -> None:
                 cv2.circle(hud, (bx, by), 7, (0, 255, 0), 2)
                 cv2.arrowedLine(hud, (bx, by), (int(bx + vx * 0.15), int(by + vy * 0.15)), (0, 255, 0), 2)
 
-            status = "ARMED" if armed else "DISARMED"
-            if failsafe:
+            if not pwm_active:
+                status = "PWM OFF"
+            elif control_active:
+                status = "ACTIVE"
+            else:
+                status = "HOLD"
+            if geofence_tripped:
+                status += " [GEOFENCE]"
+            elif failsafe:
                 status += " [FAILSAFE]"
-            elif wp_mgr.goal_reached:
+            elif wp_mgr.goal_reached and not args.open_plate:
                 status += " [GOAL]"
             cv2.putText(
                 hud,
@@ -289,7 +371,7 @@ def main() -> None:
                 (8, 22),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.5,
-                (0, 255, 0) if armed and not failsafe else (0, 180, 255),
+                (0, 255, 0) if (pwm_active and control_active and not failsafe) else (0, 180, 255),
                 2,
             )
             cv2.imshow(win_name, hud)
@@ -297,23 +379,29 @@ def main() -> None:
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
                 break
-            elif key == ord(" "):
-                armed = False
+            elif key in (ord(" "), ord("d")):
+                pwm_active = False
+                control_active = False
                 actuator.stop()
                 pid.reset()
-                print("[EMERGENCY STOP] Servos stopped / disarmed.")
+                print("[STOP PWM] Servos stopped / disarmed.")
             elif key == ord("r"):
-                if not armed:
+                if not pwm_active:
                     if actuator.enable():
-                        armed = True
+                        pwm_active = True
+                        control_active = True
                         pid.reset()
-                        print("[INFO] Closed-loop control ARMED.")
+                        print("[INFO] PWM ARMED & closed-loop PID ACTIVE (press 'r' to pause in HOLD, 'd'/SPACE for PWM OFF).")
                     else:
                         print("[WARN] Failed to enable actuator.")
+                elif control_active:
+                    control_active = False
+                    pid.reset()
+                    print("[INFO] Closed-loop PID PAUSED (HOLDING level trim with PWM ON).")
                 else:
-                    armed = False
-                    actuator.stop()
-                    print("[INFO] Closed-loop control DISARMED.")
+                    control_active = True
+                    pid.reset()
+                    print("[INFO] Closed-loop PID RESUMED.")
             elif key == ord("c"):
                 corners, _ = vision.detect_colored_markers(frame)
                 if corners is not None:
@@ -324,12 +412,17 @@ def main() -> None:
                     print("[INFO] Homography updated & saved.")
                 else:
                     print("[WARN] Could not detect 4 colored markers.")
-            elif key == ord("m"):
+            elif key == ord("m") and not args.open_plate:
                 maze_map = vision.segment_maze(rect, mask_out_ball=True)
                 plan = None
-                print(f"[INFO] Maze re-segmented (Otsu={maze_map.otsu_threshold:.1f}).")
+                print(f"[INFO] Maze re-segmented (mode={cfg.maze.wall_mode}, Otsu={maze_map.otsu_threshold:.1f}).")
             elif key == ord("e"):
                 show_edt = not show_edt
+            elif key == ord("g"):
+                geofence_enabled = not geofence_enabled
+                if geofence_enabled and geofence_mm <= 0.0:
+                    geofence_mm = cfg.control.geofence_margin_mm if cfg.control.geofence_margin_mm > 0.0 else 18.0
+                print(f"[INFO] Geofence {'ON' if geofence_enabled else 'OFF'} ({geofence_mm:.1f} mm).")
 
     finally:
         actuator.close()

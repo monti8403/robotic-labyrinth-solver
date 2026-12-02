@@ -68,10 +68,10 @@ Verified `src/actuator.py` (`EnricoESP32Actuator`) against live `Labirinto_ESP32
 | Dimension | Measured Value [mm] | Notes |
 | :--- | :--- | :--- |
 | Platform outer size | 220 × 220 | 6 mm fibreboard |
-| Corner markers center-to-center distance | TBD × TBD | Target: 200 × 200 mm (10 mm inset from edges) |
-| Maze wall thickness & height | TBD × TBD | Top edges colored matte black for Otsu |
-| Narrowest corridor width | TBD | Must exceed `2 * R_ball + margin` |
-| Ball diameter & material/color | TBD | Record solid vs hollow for inertia factor ($5/7$ vs $3/5$) |
+| Corner markers center-to-center distance | 208 × 197 | Hand-drawn red squares on taped white paper (`500×474 px` isotropic rectification) |
+| Maze wall thickness & height | Drawn (`~3–5 mm` stroke) | Cyan highlighter on white paper (`wall_mode="hsv"`), zero physical wall height for baseline test |
+| Narrowest corridor width | ~29–33 | Estimated from rectified `208×197 mm` EDT (`~7.5–9.5 mm` lateral clearance per side for 14 mm ball) |
+| Ball diameter & material/color | 14.0 mm, black hollow plastic | Lightweight hollow shell → inertia factor $3/5$ |
 
 ### 1.3 USB Webcam Bench Verification
 | Metric | Measured Value | Notes |
@@ -84,10 +84,13 @@ Verified `src/actuator.py` (`EnricoESP32Actuator`) against live `Labirinto_ESP32
 
 ---
 
-## Session 2 — 2026-11-29 (First Complete Closed-Loop Integration Test)
-*(To be filled during full system test)*
-- End-to-end latency CSV file: `logs/...`
-- Measured mean / p95 / max PC processing time: TBD ms
-- Measured UART + ESP32 ACK latency: TBD ms
-- PID tuned gains (`Kp`, `Ki`, `Kd`) and LPF cutoff `f_c`: TBD
-- Maze completion times & success rate across configurations: TBD
+## Session 2 — 2026-12-02 (Paper-Maze M1 Dry-Run & Baseline Prep for MATLAB)
+- **M1 Dry-Run Timing Breakdown (`logs/closedloop_mock_20261202_173443.csv`, `N = 22,899` frames):**
+  - Blocking webcam wait (`t_capture_ms`): mean **`36.54 ms`** (`~20–21 FPS` sustained).
+  - Pure PC processing (`t_total_pc_ms - t_capture_ms`: rectify + ball tracking + LPF + PID): mean **`4.16 ms`** (validates the `5 ms` processing assumption in MATLAB; the HUD `PC: ~45 ms` readout includes `cap.read()` wait).
+  - Total frame-to-command loop (`t_total_pc_ms`): mean **`40.70 ms`**.
+- **Breakaway Stiction & True-Zero Trim (`tools/level_platform.py`, `b` sweep):** *TBD — pending M2 bench run (`+ROLL`, `-ROLL`, `+PITCH`, `-PITCH`, derived `roll_trim_deg`, `pitch_trim_deg`, `theta_stiction`).*
+- **First Real Closed-Loop Baseline (`enrico` backend, `COM7`, `kp=0.18, ki=0.01, kd=0.12, tilt_max_deg=6.0`):**
+  - End-to-end latency CSV file: *TBD — pending M3/M4 bench run.*
+  - Live qualitative behavior (oscillations, overshoot, wall stalling): *TBD — pending M3/M4 bench run.*
+  - Measured UART + ESP32 ACK latency: *TBD — pending M3/M4 bench run.*

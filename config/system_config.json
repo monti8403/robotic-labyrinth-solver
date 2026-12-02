@@ -11,39 +11,71 @@
     "dist_coeffs": null
   },
   "board": {
-    "board_mm": 200.0,
+    "board_mm": 208.0,
+    "board_width_mm": 208.0,
+    "board_height_mm": 197.0,
     "rectified_px": 500,
     "manual_corners_px": null,
-    "cached_homography": null
+    "cached_homography": [
+      [
+        1.3241711022289693,
+        0.19961428114279436,
+        -789.866330177191
+      ],
+      [
+        -0.16256515670241004,
+        1.203218078701785,
+        -167.59807233466094
+      ],
+      [
+        4.513883598410797e-05,
+        7.760512978746215e-05,
+        1.0
+      ]
+    ]
   },
   "marker_hsv": {
-    "h_low": 95,
-    "h_high": 130,
-    "s_low": 100,
+    "h_low": 168,
+    "h_high": 10,
+    "s_low": 130,
     "s_high": 255,
-    "v_low": 70,
+    "v_low": 80,
     "v_high": 255,
     "min_area_px": 60,
-    "max_area_px": 15000
-  },
-  "ball_hsv": {
-    "h_low": 165,
-    "h_high": 12,
-    "s_low": 110,
-    "s_high": 255,
-    "v_low": 70,
-    "v_high": 255,
-    "min_area_px": 80,
-    "max_area_px": 6000,
+    "max_area_px": 15000,
     "min_circularity": 0.45
   },
+  "ball_hsv": {
+    "h_low": 0,
+    "h_high": 180,
+    "s_low": 0,
+    "s_high": 226,
+    "v_low": 0,
+    "v_high": 92,
+    "min_area_px": 150,
+    "max_area_px": 5000,
+    "min_circularity": 0.5
+  },
   "maze": {
-    "wall_mode": "otsu",
+    "wall_mode": "hsv",
     "manual_gray_thresh": 95,
+    "adaptive_block_size": 31,
+    "adaptive_c": 10,
     "morph_close_px": 5,
-    "ball_radius_mm": 8.0,
-    "safety_margin_mm": 1.0,
-    "grid_size": 100
+    "ball_radius_mm": 7.0,
+    "safety_margin_mm": 1.5,
+    "grid_size": 100,
+    "wall_hsv": {
+      "h_low": 65,
+      "h_high": 105,
+      "s_low": 55,
+      "s_high": 255,
+      "v_low": 60,
+      "v_high": 255,
+      "min_area_px": 20,
+      "max_area_px": 200000,
+      "min_circularity": 0.0
+    }
   },
   "filter": {
     "lpf_cutoff_hz": 4.5
@@ -52,7 +84,10 @@
     "edt_weight": 3.0,
     "los_min_clearance_mm": 2.0,
     "acceptance_radius_mm": 8.0,
-    "goal_xy_mm": [180.0, 180.0]
+    "goal_xy_mm": [
+      180.0,
+      180.0
+    ]
   },
   "control": {
     "kp": 0.18,
@@ -63,6 +98,9 @@
     "invert_x": false,
     "invert_y": false,
     "swap_xy": false,
+    "roll_trim_deg": 0.0,
+    "pitch_trim_deg": 0.0,
+    "geofence_margin_mm": 18.0,
     "failsafe_timeout_ms": 500.0
   },
   "actuator": {

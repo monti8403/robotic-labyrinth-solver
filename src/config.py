@@ -27,17 +27,35 @@ class CameraConfig:
 @dataclass
 class BoardConfig:
     board_mm: float = 200.0
+    board_width_mm: Optional[float] = None
+    board_height_mm: Optional[float] = None
     rectified_px: int = 500
     manual_corners_px: Optional[List[List[float]]] = None
     cached_homography: Optional[List[List[float]]] = None
 
     @property
+    def width_mm(self) -> float:
+        return float(self.board_width_mm) if self.board_width_mm is not None else float(self.board_mm)
+
+    @property
+    def height_mm(self) -> float:
+        return float(self.board_height_mm) if self.board_height_mm is not None else float(self.board_mm)
+
+    @property
+    def rectified_w_px(self) -> int:
+        return int(self.rectified_px)
+
+    @property
+    def rectified_h_px(self) -> int:
+        return max(1, int(round(self.rectified_px * (self.height_mm / self.width_mm))))
+
+    @property
     def mm_per_px(self) -> float:
-        return self.board_mm / float(self.rectified_px)
+        return self.width_mm / float(self.rectified_w_px)
 
     @property
     def px_per_mm(self) -> float:
-        return float(self.rectified_px) / self.board_mm
+        return float(self.rectified_w_px) / self.width_mm
 
 
 @dataclass
@@ -55,12 +73,27 @@ class HSVRangeConfig:
 
 @dataclass
 class MazeConfig:
-    wall_mode: str = "otsu"  # "otsu" | "manual_thresh"
+    wall_mode: str = "otsu"  # "otsu" | "adaptive" | "hsv" | "manual_thresh"
     manual_gray_thresh: int = 95
+    adaptive_block_size: int = 31
+    adaptive_c: int = 10
     morph_close_px: int = 5
     ball_radius_mm: float = 8.0
     safety_margin_mm: float = 1.0
     grid_size: int = 100
+    wall_hsv: HSVRangeConfig = field(
+        default_factory=lambda: HSVRangeConfig(
+            h_low=75,
+            h_high=110,
+            s_low=60,
+            s_high=255,
+            v_low=70,
+            v_high=255,
+            min_area_px=20,
+            max_area_px=200000,
+            min_circularity=0.0,
+        )
+    )
 
 
 @dataclass
@@ -86,6 +119,9 @@ class ControlConfig:
     invert_x: bool = False
     invert_y: bool = False
     swap_xy: bool = False
+    roll_trim_deg: float = 0.0
+    pitch_trim_deg: float = 0.0
+    geofence_margin_mm: float = 25.0
     failsafe_timeout_ms: float = 500.0
 
 
@@ -121,12 +157,19 @@ class SystemConfig:
             cfg.save(p)
             return cfg
         raw = json.loads(p.read_text(encoding="utf-8"))
+        maze_raw = dict(raw.get("maze", {}))
+        wall_hsv_raw = maze_raw.pop("wall_hsv", None)
+        maze_cfg = (
+            MazeConfig(**maze_raw, wall_hsv=HSVRangeConfig(**wall_hsv_raw))
+            if isinstance(wall_hsv_raw, dict)
+            else MazeConfig(**maze_raw)
+        )
         return cls(
             camera=CameraConfig(**raw.get("camera", {})),
             board=BoardConfig(**raw.get("board", {})),
             marker_hsv=HSVRangeConfig(**raw.get("marker_hsv", {})),
             ball_hsv=HSVRangeConfig(**raw.get("ball_hsv", {})),
-            maze=MazeConfig(**raw.get("maze", {})),
+            maze=maze_cfg,
             filter=FilterConfig(**raw.get("filter", {})),
             planner=PlannerConfig(**raw.get("planner", {})),
             control=ControlConfig(**raw.get("control", {})),

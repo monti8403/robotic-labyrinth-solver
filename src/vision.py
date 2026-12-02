@@ -150,10 +150,11 @@ class VisionPipeline:
         return order_corners_tl_tr_br_bl(top4), mask
 
     def compute_homography(self, corners_px: np.ndarray) -> np.ndarray:
-        """Compute static 3x3 planar homography H mapping 4 corners to the rectified square canvas."""
+        """Compute static 3x3 planar homography H mapping 4 corners to the rectified canvas."""
         src = order_corners_tl_tr_br_bl(corners_px)
-        size = float(self.cfg.board.rectified_px - 1)
-        dst = np.array([[0.0, 0.0], [size, 0.0], [size, size], [0.0, size]], dtype=np.float32)
+        w_px = float(self.cfg.board.rectified_w_px - 1)
+        h_px = float(self.cfg.board.rectified_h_px - 1)
+        dst = np.array([[0.0, 0.0], [w_px, 0.0], [w_px, h_px], [0.0, h_px]], dtype=np.float32)
         self.H = cv2.getPerspectiveTransform(src, dst)
         self.cfg.board.cached_homography = self.H.tolist()
         return self.H
@@ -161,37 +162,58 @@ class VisionPipeline:
     def rectify(self, frame_bgr: np.ndarray) -> np.ndarray:
         if self.H is None:
             raise RuntimeError("Homography H is not calibrated yet.")
-        sz = self.cfg.board.rectified_px
-        return cv2.warpPerspective(frame_bgr, self.H, (sz, sz))
+        return cv2.warpPerspective(
+            frame_bgr,
+            self.H,
+            (self.cfg.board.rectified_w_px, self.cfg.board.rectified_h_px),
+        )
 
     def segment_maze(self, rectified_bgr: np.ndarray, mask_out_ball: bool = True) -> MazeMap:
-        """Extract binary maze walls (Otsu or manual grayscale threshold), dilate at full
-        500x500 px resolution by R_ball + safety_margin, downsample to grid_size x grid_size,
-        and compute exact Euclidean Distance Transform in mm.
+        """Extract binary maze walls (HSV, Otsu, adaptive Gaussian, or manual threshold),
+        apply Opening -> Closing morphology, dilate at full 500x500 px resolution by
+        R_ball + safety_margin, downsample to grid_size x grid_size, and compute exact EDT in mm.
         """
-        gray = cv2.cvtColor(rectified_bgr, cv2.COLOR_BGR2GRAY)
-        blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+        blurred_bgr = cv2.GaussianBlur(rectified_bgr, (5, 5), 0)
+        hsv = cv2.cvtColor(blurred_bgr, cv2.COLOR_BGR2HSV)
 
-        if self.cfg.maze.wall_mode == "otsu":
-            otsu_val, walls_bin = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+        mode = self.cfg.maze.wall_mode
+        if mode == "hsv":
+            walls_bin = hsv_mask(hsv, self.cfg.maze.wall_hsv)
+            otsu_val = -1.0
+        elif mode == "adaptive":
+            gray = cv2.cvtColor(blurred_bgr, cv2.COLOR_BGR2GRAY)
+            block_size = max(3, int(self.cfg.maze.adaptive_block_size) | 1)
+            walls_bin = cv2.adaptiveThreshold(
+                gray,
+                255,
+                cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                cv2.THRESH_BINARY_INV,
+                block_size,
+                int(self.cfg.maze.adaptive_c),
+            )
+            otsu_val = -1.0
+        elif mode == "otsu":
+            gray = cv2.cvtColor(blurred_bgr, cv2.COLOR_BGR2GRAY)
+            otsu_val, walls_bin = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
         else:
+            gray = cv2.cvtColor(blurred_bgr, cv2.COLOR_BGR2GRAY)
             otsu_val = float(self.cfg.maze.manual_gray_thresh)
-            _, walls_bin = cv2.threshold(blurred, self.cfg.maze.manual_gray_thresh, 255, cv2.THRESH_BINARY_INV)
+            _, walls_bin = cv2.threshold(gray, self.cfg.maze.manual_gray_thresh, 255, cv2.THRESH_BINARY_INV)
 
-        # Optionally exclude colored ball & corner markers so they are never treated as walls
-        hsv = cv2.cvtColor(rectified_bgr, cv2.COLOR_BGR2HSV)
+        # Exclude corner markers and (for grayscale modes) the ball so they are never treated as walls
         marker_m = hsv_mask(hsv, self.cfg.marker_hsv)
+        marker_m = cv2.dilate(marker_m, self._kernel_3, iterations=1)
         walls_bin = cv2.bitwise_and(walls_bin, cv2.bitwise_not(marker_m))
-        if mask_out_ball:
+        if mask_out_ball and mode != "hsv":
             ball_m = hsv_mask(hsv, self.cfg.ball_hsv)
             ball_m = cv2.dilate(ball_m, self._kernel_5, iterations=2)
             walls_bin = cv2.bitwise_and(walls_bin, cv2.bitwise_not(ball_m))
 
-        # Morphological closing to bridge micro-gaps in wall tops (Szeliski Ch. 3.3)
+        # Morphology aligned with course slides: Opening (remove isolated noise), then Closing (bridge gaps)
+        walls_bin = cv2.morphologyEx(walls_bin, cv2.MORPH_OPEN, self._kernel_3)
         k_close = max(3, self.cfg.maze.morph_close_px | 1)
         close_se = cv2.getStructuringElement(cv2.MORPH_RECT, (k_close, k_close))
         walls_bin = cv2.morphologyEx(walls_bin, cv2.MORPH_CLOSE, close_se)
-        walls_bin = cv2.morphologyEx(walls_bin, cv2.MORPH_OPEN, self._kernel_3)
 
         # Full-resolution morphological inflation by R_ball + safety_margin
         inflate_mm = self.cfg.maze.ball_radius_mm + self.cfg.maze.safety_margin_mm
@@ -205,11 +227,12 @@ class VisionPipeline:
         edt_px = cv2.distanceTransform(free_px, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
         edt_mm_full = edt_px * self.cfg.board.mm_per_px
 
-        # Downsample cleanly to grid_size x grid_size (e.g., 100x100 = 2.0 mm/cell)
-        g = self.cfg.maze.grid_size
-        occ_resized = cv2.resize(inflated_px, (g, g), interpolation=cv2.INTER_AREA)
+        # Downsample cleanly to isotropic grid cells (e.g., 2.08 mm/cell for 208x197 mm)
+        g_w = self.cfg.maze.grid_size
+        g_h = max(1, int(round(g_w * (self.cfg.board.height_mm / self.cfg.board.width_mm))))
+        occ_resized = cv2.resize(inflated_px, (g_w, g_h), interpolation=cv2.INTER_AREA)
         occupancy_grid = (occ_resized > 127).astype(np.uint8)
-        edt_mm_grid = cv2.resize(edt_mm_full, (g, g), interpolation=cv2.INTER_AREA).astype(np.float32)
+        edt_mm_grid = cv2.resize(edt_mm_full, (g_w, g_h), interpolation=cv2.INTER_AREA).astype(np.float32)
         edt_mm_grid[occupancy_grid == 1] = 0.0
 
         return MazeMap(
@@ -225,6 +248,14 @@ class VisionPipeline:
         blurred = cv2.GaussianBlur(rectified_bgr, (5, 5), 0)
         hsv = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
         mask = hsv_mask(hsv, self.cfg.ball_hsv)
+
+        # Exclude corner markers and (when using colored walls) maze strokes
+        marker_m = hsv_mask(hsv, self.cfg.marker_hsv)
+        mask = cv2.bitwise_and(mask, cv2.bitwise_not(marker_m))
+        if self.cfg.maze.wall_mode == "hsv":
+            wall_m = hsv_mask(hsv, self.cfg.maze.wall_hsv)
+            mask = cv2.bitwise_and(mask, cv2.bitwise_not(wall_m))
+
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self._kernel_3)
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self._kernel_5)
 

@@ -55,6 +55,24 @@ class SingleAxisPID:
         return max(-self.limit, min(self.limit, u))
 
 
+def axes_to_tilt(
+    ux_deg: float,
+    uy_deg: float,
+    invert_x: bool = False,
+    invert_y: bool = False,
+    swap_xy: bool = False,
+) -> Tuple[float, float]:
+    """Map image-frame control angles (ux, uy) to physical (roll_deg, pitch_deg)."""
+    sx = -ux_deg if invert_x else ux_deg
+    sy = -uy_deg if invert_y else uy_deg
+    # Default physical convention from Labirinto_ESP32.ino:
+    #   pitch > 0 lowers +X edge -> rolls ball toward +X
+    #   roll  > 0 raises +Y edge -> rolls ball toward -Y (adjustable via invert_y/swap_xy)
+    if swap_xy:
+        return sx, sy
+    return -sy, sx
+
+
 class DecoupledDualPID:
     def __init__(self, cfg: ControlConfig) -> None:
         self.cfg = cfg
@@ -64,6 +82,10 @@ class DecoupledDualPID:
     def reset(self) -> None:
         self.pid_x.reset()
         self.pid_y.reset()
+
+    def neutral_tilt(self) -> Tuple[float, float]:
+        """Return software-leveled neutral (roll_trim_deg, pitch_trim_deg)."""
+        return (self.cfg.roll_trim_deg, self.cfg.pitch_trim_deg)
 
     def update(
         self,
@@ -77,15 +99,10 @@ class DecoupledDualPID:
         ux = self.pid_x.update(ex, vel_xy_mm_s[0], dt_s)
         uy = self.pid_y.update(ey, vel_xy_mm_s[1], dt_s)
 
-        sx = -ux if self.cfg.invert_x else ux
-        sy = -uy if self.cfg.invert_y else uy
-        # Default physical convention from Labirinto_ESP32.ino:
-        #   pitch > 0 lowers +X edge -> rolls ball toward +X
-        #   roll  > 0 raises +Y edge -> rolls ball toward -Y (adjustable via invert_y/swap_xy)
-        if self.cfg.swap_xy:
-            roll_deg, pitch_deg = sx, sy
-        else:
-            roll_deg, pitch_deg = -sy, sx
+        roll_deg, pitch_deg = axes_to_tilt(ux, uy, self.cfg.invert_x, self.cfg.invert_y, self.cfg.swap_xy)
+        lim = abs(self.cfg.tilt_max_deg)
+        roll_deg = max(-lim, min(lim, roll_deg + self.cfg.roll_trim_deg))
+        pitch_deg = max(-lim, min(lim, pitch_deg + self.cfg.pitch_trim_deg))
 
         return ControlOutput(
             roll_deg=roll_deg,

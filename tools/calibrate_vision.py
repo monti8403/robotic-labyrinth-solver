@@ -99,7 +99,9 @@ def main() -> None:
         "\n=== Interactive Vision Calibration ===\n"
         "  1 : Tune MARKER HSV (4 corner markers)\n"
         "  2 : Tune BALL HSV (supports red wrap-around: H_low > H_high)\n"
-        "  3 : Preview MAZE Otsu wall segmentation + safety inflation\n"
+        "  3 : Preview MAZE wall segmentation + safety inflation\n"
+        "  4 : Tune WALL HSV (e.g., cyan highlighter walls)\n"
+        "  w : Cycle maze wall_mode (hsv / otsu / adaptive / manual_thresh)\n"
         "  a : Auto-calibrate homography from 4 colored markers\n"
         "  m : Manual 4-click homography calibration (for testing before gluing markers)\n"
         "  g : Toggle straight distortion-check grid\n"
@@ -161,6 +163,37 @@ def main() -> None:
                         (0, 255, 255),
                         2,
                     )
+            elif mode == "wall":
+                read_trackbars(cfg.maze.wall_hsv)
+                if vision.H is not None:
+                    rect = vision.rectify(frame)
+                    blurred = cv2.GaussianBlur(rect, (5, 5), 0)
+                    hsv = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
+                    w_mask = hsv_mask(hsv, cfg.maze.wall_hsv)
+                    preview = rect.copy()
+                    w_tint = np.zeros_like(preview)
+                    w_tint[w_mask > 0] = (0, 255, 0)
+                    preview = cv2.addWeighted(preview, 0.75, w_tint, 0.35, 0)
+                    cv2.putText(
+                        preview,
+                        f"WALL HSV ({cfg.maze.wall_mode})",
+                        (10, 25),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.55,
+                        (0, 255, 255),
+                        2,
+                    )
+                else:
+                    preview = np.zeros((300, 500, 3), dtype=np.uint8)
+                    cv2.putText(
+                        preview,
+                        "Calibrate homography first ('a' or 'm')",
+                        (25, 150),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.65,
+                        (0, 180, 255),
+                        2,
+                    )
             else:
                 if vision.H is not None:
                     rect = vision.rectify(frame)
@@ -172,9 +205,14 @@ def main() -> None:
                     wall_tint[maze_map.walls_bin_px > 0] = (0, 0, 255)
                     preview = cv2.addWeighted(preview, 0.7, inf_tint, 0.25, 0)
                     preview = cv2.addWeighted(preview, 1.0, wall_tint, 0.4, 0)
+                    mode_lbl = (
+                        f"Mode=otsu (T={maze_map.otsu_threshold:.1f})"
+                        if cfg.maze.wall_mode == "otsu"
+                        else f"Mode={cfg.maze.wall_mode}"
+                    )
                     cv2.putText(
                         preview,
-                        f"Otsu thresh={maze_map.otsu_threshold:.1f} | Red=Wall, Orange=Inflated",
+                        f"{mode_lbl} | Red=Wall, Orange=Inflated",
                         (10, 22),
                         cv2.FONT_HERSHEY_SIMPLEX,
                         0.5,
@@ -218,7 +256,16 @@ def main() -> None:
                 print("[MODE] Tuning BALL HSV")
             elif key == ord("3"):
                 mode = "maze"
-                print("[MODE] Previewing Otsu MAZE segmentation")
+                print(f"[MODE] Previewing MAZE segmentation (wall_mode={cfg.maze.wall_mode})")
+            elif key == ord("4"):
+                mode = "wall"
+                load_trackbars(cfg.maze.wall_hsv)
+                print("[MODE] Tuning WALL HSV (e.g. cyan highlighter)")
+            elif key == ord("w"):
+                modes = ("hsv", "otsu", "adaptive", "manual_thresh")
+                cur = cfg.maze.wall_mode if cfg.maze.wall_mode in modes else "hsv"
+                cfg.maze.wall_mode = modes[(modes.index(cur) + 1) % len(modes)]
+                print(f"[INFO] Maze wall_mode switched to '{cfg.maze.wall_mode}'")
             elif key == ord("a"):
                 corners, _ = vision.detect_colored_markers(frame)
                 if corners is not None:
@@ -237,6 +284,8 @@ def main() -> None:
                     read_trackbars(cfg.marker_hsv)
                 elif mode == "ball":
                     read_trackbars(cfg.ball_hsv)
+                elif mode == "wall":
+                    read_trackbars(cfg.maze.wall_hsv)
                 cfg.save(args.config)
                 print(f"[SAVED] Configuration saved to {args.config}")
 
