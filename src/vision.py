@@ -146,8 +146,24 @@ class VisionPipeline:
             return None, mask
 
         candidates.sort(key=lambda item: item[0], reverse=True)
-        top4 = np.array([[c[1], c[2]] for c in candidates[:4]], dtype=np.float32)
-        return order_corners_tl_tr_br_bl(top4), mask
+        # Non-maximum spatial suppression: ignore split fragments within 40 px of a larger marker
+        distinct: list[Tuple[float, float, float]] = []
+        for area, cx, cy in candidates:
+            if all(math.hypot(cx - dx, cy - dy) >= 40.0 for _, dx, dy in distinct):
+                distinct.append((area, cx, cy))
+                if len(distinct) == 4:
+                    break
+
+        if len(distinct) < 4:
+            return None, mask
+
+        ordered = order_corners_tl_tr_br_bl(np.array([[c[1], c[2]] for c in distinct], dtype=np.float32))
+        # Reject degenerate/tiny quads (e.g. fragments on one object) before computing H
+        edges = [float(np.linalg.norm(ordered[(i + 1) % 4] - ordered[i])) for i in range(4)]
+        quad_area = float(cv2.contourArea(ordered))
+        if min(edges) < 60.0 or quad_area < 5000.0 or not cv2.isContourConvex(ordered):
+            return None, mask
+        return ordered, mask
 
     def compute_homography(self, corners_px: np.ndarray) -> np.ndarray:
         """Compute static 3x3 planar homography H mapping 4 corners to the rectified canvas."""

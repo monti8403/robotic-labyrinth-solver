@@ -89,8 +89,12 @@ Verified `src/actuator.py` (`EnricoESP32Actuator`) against live `Labirinto_ESP32
   - Blocking webcam wait (`t_capture_ms`): mean **`36.54 ms`** (`~20–21 FPS` sustained).
   - Pure PC processing (`t_total_pc_ms - t_capture_ms`: rectify + ball tracking + LPF + PID): mean **`4.16 ms`** (validates the `5 ms` processing assumption in MATLAB; the HUD `PC: ~45 ms` readout includes `cap.read()` wait).
   - Total frame-to-command loop (`t_total_pc_ms`): mean **`40.70 ms`**.
-- **Breakaway Stiction & True-Zero Trim (`tools/level_platform.py`, `b` sweep):** *TBD — pending M2 bench run (`+ROLL`, `-ROLL`, `+PITCH`, `-PITCH`, derived `roll_trim_deg`, `pitch_trim_deg`, `theta_stiction`).*
+- **Breakaway Stiction & True-Zero Trim (`tools/level_platform.py`, saved in `config/system_config.json`):**
+  - Calibrated level trim: `roll_trim_deg = +2.0°`, `pitch_trim_deg = -0.9°`.
+  - Axis signs: `invert_x = true`, `invert_y = true`, `swap_xy = false`.
 - **First Real Closed-Loop Baseline (`enrico` backend, `COM7`, `kp=0.18, ki=0.01, kd=0.12, tilt_max_deg=6.0`):**
-  - End-to-end latency CSV file: *TBD — pending M3/M4 bench run.*
-  - Live qualitative behavior (oscillations, overshoot, wall stalling): *TBD — pending M3/M4 bench run.*
-  - Measured UART + ESP32 ACK latency: *TBD — pending M3/M4 bench run.*
+  - End-to-end latency CSV file: [`docs/bench_data/closedloop_enrico_20261202_190233.csv`](./bench_data/closedloop_enrico_20261202_190233.csv) (`N = 1,457` frames, `73.60 s`).
+  - Blocking webcam wait (`t_capture_ms`): mean **`40.32 ms`**.
+  - Pure PC processing (`t_total_pc_ms - t_capture_ms`): mean **`4.47 ms`**, p95 **`5.53 ms`** (total frame-to-command `t_total_pc_ms` mean **`44.79 ms`**).
+  - `uart_ack_rtt_ms` (`N = 1,111`): mean **`50.17 ms`**, p95 **`63.37 ms`** *(reflects next-frame polling cadence in `src/main.py`; true synchronous ESP32 ACK RTT is `4.60 ms` mean per §1.1.3)*.
+  - Ball tracking & progression: `ball_found = 359 / 1,457` frames (`failsafe_frames = 1,045`), reached `wp_idx` `1 → 4`.

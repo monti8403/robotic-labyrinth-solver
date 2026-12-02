@@ -18,18 +18,18 @@
     "manual_corners_px": null,
     "cached_homography": [
       [
-        1.3241711022289693,
-        0.19961428114279436,
-        -789.866330177191
+        1.3217594046559815,
+        0.1930560425415401,
+        -722.1978727406841
       ],
       [
-        -0.16256515670241004,
-        1.203218078701785,
-        -167.59807233466094
+        -0.15435002159410977,
+        1.1954297088403303,
+        -139.89901960215886
       ],
       [
-        4.513883598410797e-05,
-        7.760512978746215e-05,
+        5.6603834302183756e-05,
+        4.8657122465045265e-05,
         1.0
       ]
     ]
@@ -49,9 +49,9 @@
     "h_low": 0,
     "h_high": 180,
     "s_low": 0,
-    "s_high": 226,
+    "s_high": 232,
     "v_low": 0,
-    "v_high": 92,
+    "v_high": 66,
     "min_area_px": 150,
     "max_area_px": 5000,
     "min_circularity": 0.5
@@ -95,11 +95,11 @@
     "kd": 0.12,
     "tilt_max_deg": 6.0,
     "integral_limit": 25.0,
-    "invert_x": false,
-    "invert_y": false,
+    "invert_x": true,
+    "invert_y": true,
     "swap_xy": false,
-    "roll_trim_deg": 0.0,
-    "pitch_trim_deg": 0.0,
+    "roll_trim_deg": 2.0,
+    "pitch_trim_deg": -0.9,
     "geofence_margin_mm": 18.0,
     "failsafe_timeout_ms": 500.0
   },
