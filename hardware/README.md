@@ -31,7 +31,7 @@ All parts were printed on an Artillery Hornet (0.4 mm nozzle, SUNLU PLA+).
 
 ### Not validated
 
-- No strength, load, backlash or durability test has been done.
+- No strength, load or durability test has been done. Backlash measured on 2026-12-02 with a phone inclinometer: about 2° peak-to-peak of platform tilt (axis not recorded; `docs/test_log.md`).
 - The servo shaft offsets (10 mm along the body, centring in the 20 mm thickness) are nominal and must be checked on the bench.
 - Maze wall layout and cutting are illustrative, not a final cutting plan.
 - On 2026-11-28 the servos and horns were mounted with the platform detached. The full linkage has not been tested yet.

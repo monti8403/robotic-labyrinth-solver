@@ -102,3 +102,5 @@ Verified `src/actuator.py` (`EnricoESP32Actuator`) against live `Labirinto_ESP32
   - Pure PC processing (`t_total_pc_ms - t_capture_ms`): mean **`4.47 ms`**, p95 **`5.53 ms`** (total frame-to-command `t_total_pc_ms` mean **`44.79 ms`**).
   - `uart_ack_rtt_ms` (`N = 1,111`): mean **`50.17 ms`**, p95 **`63.37 ms`** *(reflects next-frame polling cadence in `src/main.py`; true synchronous ESP32 ACK RTT is `4.60 ms` mean per §1.1.3)*.
   - Ball tracking & progression: `ball_found = 359 / 1,457` frames (`failsafe_frames = 1,045`), reached `wp_idx` `1 → 4`.
+  - Command-to-ball response delay (analysis of this CSV, `hardware/simulation/README.md`): mean **`231 ms`** from each sign change of the effective tilt command (sent) to the extremum of the measured ball velocity, over both axes.
+- **Mechanical backlash (2026-12-02, phone inclinometer, servos powered and still):** about **`2°`** peak-to-peak of platform tilt (axis not recorded).
