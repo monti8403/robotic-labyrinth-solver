@@ -89,9 +89,13 @@ Verified `src/actuator.py` (`EnricoESP32Actuator`) against live `Labirinto_ESP32
   - Blocking webcam wait (`t_capture_ms`): mean **`36.54 ms`** (`~20–21 FPS` sustained).
   - Pure PC processing (`t_total_pc_ms - t_capture_ms`: rectify + ball tracking + LPF + PID): mean **`4.16 ms`** (validates the `5 ms` processing assumption in MATLAB; the HUD `PC: ~45 ms` readout includes `cap.read()` wait).
   - Total frame-to-command loop (`t_total_pc_ms`): mean **`40.70 ms`**.
-- **Breakaway Stiction & True-Zero Trim (`tools/level_platform.py`, saved in `config/system_config.json`):**
-  - Calibrated level trim: `roll_trim_deg = +2.0°`, `pitch_trim_deg = -0.9°`.
+- **Breakaway Stiction & True-Zero Trim (`tools/level_platform.py`, `b` sweep, saved in `docs/bench_data/stiction_summary.json` & `config/system_config.json`):**
+  - Raw 4-direction breakaway thresholds (`0.2° / 0.6 s` steps, `6 mm` move threshold): `+ROLL = +4.40°` (`dx=-1.5, dy=+6.2 mm`), `-ROLL = -0.40°` (`dx=-4.5, dy=-4.1 mm`), `+PITCH = +0.20°` (`dx=-3.0, dy=-5.9 mm`), `-PITCH = -2.00°` (`dx=+6.1, dy=-0.7 mm`).
+  - Derived half-deadband **stiction**: `roll = 2.40°`, `pitch = 1.10°` (hollow 14 mm plastic ball on paper).
+  - Derived true-zero trim: `roll_trim_deg = +2.000°`, `pitch_trim_deg = -0.900°`.
   - Axis signs: `invert_x = true`, `invert_y = true`, `swap_xy = false`.
+- **Reconstructed Screenshot A\* Waypoints (`docs/bench_data/screenshot_waypoints.json`):**
+  - `[(107.12, 90.48), (105.04, 88.4), (96.72, 80.08), (96.72, 55.12), (88.4, 46.8), (59.28, 42.64), (48.88, 30.16), (40.56, 21.84), (26.0, 21.84), (23.92, 21.84)]` mm (`10` waypoints).
 - **First Real Closed-Loop Baseline (`enrico` backend, `COM7`, `kp=0.18, ki=0.01, kd=0.12, tilt_max_deg=6.0`):**
   - End-to-end latency CSV file: [`docs/bench_data/closedloop_enrico_20261202_190233.csv`](./bench_data/closedloop_enrico_20261202_190233.csv) (`N = 1,457` frames, `73.60 s`).
   - Blocking webcam wait (`t_capture_ms`): mean **`40.32 ms`**.
