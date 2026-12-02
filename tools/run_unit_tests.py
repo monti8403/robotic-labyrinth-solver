@@ -25,6 +25,7 @@ from src.actuator import closed_form_ik_deg
 from src.config import SystemConfig
 from src.control import DecoupledDualPID, WaypointManager
 from src.planner import plan_centerline_astar
+from src.ui_tk import compute_letterbox, map_canvas_to_image_xy
 from src.vision import FirstOrderLowPassFilter, VisionPipeline
 from tools.level_platform import infer_axis_signs
 
@@ -249,9 +250,27 @@ def test_paper_maze_red_cyan_black_and_trim() -> None:
     )
 
 
+def test_ui_letterbox_mapping() -> None:
+    # 500x474 image inside an 800x600 canvas -> height-limited scale = 600/474
+    dw, dh, ox, oy, scale = compute_letterbox(800, 600, 500, 474)
+    assert dh == 600 and dw == int(round(500 * (600.0 / 474.0)))
+    assert oy == 0 and ox == (800 - dw) // 2 and abs(scale - (600.0 / 474.0)) < 1e-6
+
+    # Click outside letterbox margin -> None
+    assert map_canvas_to_image_xy(0, 300, 800, 600, 500, 474) is None
+    assert map_canvas_to_image_xy(799, 300, 800, 600, 500, 474) is None
+
+    # Click top-left and center inside rendered image
+    assert map_canvas_to_image_xy(ox, oy, 800, 600, 500, 474) == (0, 0)
+    cx, cy = map_canvas_to_image_xy(400, 300, 800, 600, 500, 474) or (-1, -1)
+    assert abs(cx - 250) <= 1 and abs(cy - 237) <= 1
+    print("[PASS] UI letterbox & click-to-image coordinate mapping verified")
+
+
 if __name__ == "__main__":
     test_closed_form_ik()
     test_synthetic_vision_and_planner()
     test_lpf_and_pid()
     test_paper_maze_red_cyan_black_and_trim()
+    test_ui_letterbox_mapping()
     print("\nALL UNIT TESTS PASSED.")
