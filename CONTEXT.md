@@ -96,10 +96,14 @@ To avoid merge conflicts and silent regressions while working in parallel, edit 
 - **Physical Board Prep:** Pending matte-black wall tops, 4 blue corner markers (`12×12 mm`), and final ball selection (diameter, color, solid vs hollow).
 
 ### Next Session Starting Point (Resume Here)
-1. **Physical Board & Optical Prep:** Glue 4 matte blue corner markers (`12×12 mm`, record exact center-to-center mm in `config/system_config.json` and `docs/test_log.md`), color maze wall tops matte black, mount overhead USB webcam (`GENERAL WEBCAM`, index `1`, `CAP_DSHOW`), and select final matte ball (measure diameter & solid vs hollow for inertia factor $5/7$ vs $3/5$).
-2. **Mechanical Neutral Recheck:** Re-verify spirit-level neutral (`NEUTRO_US`) once maze walls are attached.
-3. **Vision Calibration & Dry-Run Profiling:** Run `python tools/calibrate_vision.py --camera 1` (verify auto 4-marker homography, Otsu walls, ball HSV, save to `config/system_config.json`), then run `python -m src.main --camera 1 --dry-run` to capture real PC-side CSV latency logs (`logs/`).
-4. **First Closed-Loop Run:** Run `python -m src.main --camera 1 --backend enrico --port COM7` (starts DISARMED; verify image-to-tilt signs `invert_x`/`invert_y`/`swap_xy` first, then arm with `r` and tune PID + LPF `f_c`, keeping `SPACE` and hardware switch `SW1` ready).
+- **Current Branch:** `exp/2026-12-02-paper-maze-e2e` (paper-maze testbed: `208×197 mm` board, red corner markers, cyan highlighter walls, 14 mm black hollow plastic ball, `roll_trim=+2.0°`, `pitch_trim=-0.9°`, `stiction_roll=2.40°`, `stiction_pitch=1.10°`).
+- **What Is Left To Do:**
+  1. **UI Polish & Responsiveness (`src/ui_tk.py`, `tools/calibrate_vision.py`, `tools/level_platform.py`, `src/main.py`):**
+     - Clarify/document `w` (*Cycle Wall Mode*: switches maze segmentation between `hsv`, `otsu`, `adaptive`, `manual_thresh`) in `calibrate_vision.py`.
+     - Optimize UI responsiveness/lag in `level_platform.py` and `src/main.py` (especially Goal-click update latency & `root.after(10, tick)` + `ImageTk` / `cap.read()` scheduling on the Tk main thread).
+  2. **MATLAB Validation & PID Tuning (Enrico + Lorenzo):** Use `docs/bench_data/closedloop_enrico_20261202_190233.csv`, `stiction_summary.json`, and `screenshot_waypoints.json` to validate the MATLAB model and tune `Kp, Ki, Kd` (addressing `2.40° / 1.10°` stiction).
+  3. **M3 & M4 Full Closed-Loop Runs:** Run `python -m src.main --camera 1 --backend enrico --port COM7 --open-plate` (M3) and full maze traversal (M4), recording final CSVs and metrics in `docs/test_log.md`.
+  4. **Final Physical Board (Delivery 3):** Mount physical 3D-printed/MDF matte-black walls, 4 matte corner markers, and capture demo videos + Delivery 3 PDF report.
 
 ---
 
@@ -128,3 +132,4 @@ To avoid merge conflicts and silent regressions while working in parallel, edit 
 | 2026-12-02 | Lorenzo Montineri | `exp/2026-12-02-paper-maze-e2e` | Bench / Data | Added degenerate-quad guard in `detect_colored_markers`, recorded M2 trim (`roll=+2.0°`, `pitch=-0.9°`, `invert_x=true`, `invert_y=true`) in `config/system_config.json`, and archived first real closed-loop run `docs/bench_data/closedloop_enrico_20261202_190233.csv` (`N=1,457`, `4.47 ms` pure PC proc) in `docs/test_log.md` | Contracts A, B, C (`v1.0`) preserved |
 | 2026-12-02 | Lorenzo Montineri | `exp/2026-12-02-paper-maze-e2e` | Bench / Data | Archived exact 4-direction breakaway stiction (`+4.40/-0.40°` roll, `+0.20/-2.00°` pitch -> `stiction_roll=2.40°`, `stiction_pitch=1.10°`) in `docs/bench_data/stiction_summary.json` and screenshot A\* waypoints in `docs/bench_data/screenshot_waypoints.json`; added clean maze/waypoint export and optical camera latency probe | Contracts A, B, C (`v1.0`) preserved |
 | 2026-12-02 | Lorenzo Montineri | `exp/2026-12-02-paper-maze-e2e` | UI / Tools | Created shared dark resizable Tkinter+Pillow UI (`src/ui_tk.py`) with draggable splitters and English legends; upgraded `tools/calibrate_vision.py` (single 3-pane window), `tools/level_platform.py`, `src/main.py` (operational controls only), and `tools/measure_cam_latency.py` | Contracts A, B, C (`v1.0`) preserved |
+| 2026-12-02 | Lorenzo Montineri | `exp/2026-12-02-paper-maze-e2e` | Handover / Docs | Updated `CONTEXT.md` §5 with exact resume point, remaining M3/M4 & MATLAB tasks, and UI backlog (clarify `w` wall-mode toggle; fix UI/goal-click lag in `level_platform.py` & `src/main.py`) | None |
