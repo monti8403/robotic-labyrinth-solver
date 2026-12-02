@@ -9,6 +9,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import time
 from pathlib import Path
 from typing import Optional, Tuple
@@ -229,9 +230,27 @@ def main() -> None:
                     plan_ms = (time.perf_counter() - t_plan0) * 1000.0
                     if plan.success:
                         wp_mgr.set_waypoints(plan.waypoints_mm)
+                        wps_rounded = [[round(wx, 2), round(wy, 2)] for wx, wy in plan.waypoints_mm]
                         print(
                             f"[INFO] A* solved in {plan_ms:.2f} ms "
                             f"({plan.expanded_nodes} nodes, {len(plan.waypoints_mm)} waypoints)."
+                        )
+                        print(f"[INFO] Waypoints (mm): {[tuple(p) for p in wps_rounded]}")
+                        cv2.imwrite(str(logs_dir / "last_rectified_clean.png"), rect)
+                        cv2.imwrite(str(logs_dir / "last_walls_bin.png"), maze_map.walls_bin_px)
+                        (logs_dir / "last_maze_export.json").write_text(
+                            json.dumps(
+                                {
+                                    "board_width_mm": cfg.board.width_mm,
+                                    "board_height_mm": cfg.board.height_mm,
+                                    "grid_shape": list(maze_map.occupancy_grid.shape),
+                                    "start_mm": [round(fx, 2), round(fy, 2)],
+                                    "goal_mm": [round(goal_mm[0], 2), round(goal_mm[1], 2)],
+                                    "waypoints_mm": wps_rounded,
+                                },
+                                indent=2,
+                            ),
+                            encoding="utf-8",
                         )
                     else:
                         print(f"[WARN] A* found no path to goal {goal_mm} ({plan_ms:.2f} ms).")

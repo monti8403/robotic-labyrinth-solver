@@ -12,6 +12,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import sys
 import time
@@ -324,6 +325,24 @@ def main() -> None:
                         roll_cmd = _clamp(roll_trim, max_deg)
                         pitch_cmd = _clamp(pitch_trim, max_deg)
                         last_verify_summary = f"Stict R:{stict_roll:.2f} P:{stict_pitch:.2f}deg"
+                        summary_payload = {
+                            "breakaway_deg": {
+                                "+ROLL": r_pos,
+                                "-ROLL": r_neg,
+                                "+PITCH": p_pos,
+                                "-PITCH": p_neg,
+                            },
+                            "stiction_roll_deg": stict_roll,
+                            "stiction_pitch_deg": stict_pitch,
+                            "roll_trim_deg": roll_trim,
+                            "pitch_trim_deg": pitch_trim,
+                            "invert_x": inv_x,
+                            "invert_y": inv_y,
+                            "swap_xy": sw_xy,
+                        }
+                        summary_path = ROOT / "docs" / "bench_data" / "stiction_summary.json"
+                        summary_path.parent.mkdir(parents=True, exist_ok=True)
+                        summary_path.write_text(json.dumps(summary_payload, indent=2), encoding="utf-8")
                         print(
                             "\n=== STICTION & LEVEL SUMMARY (Copy for MATLAB / Enrico) ===\n"
                             f"  Breakaway: +ROLL={r_pos:+.2f} deg, -ROLL={r_neg:+.2f} deg | "
@@ -331,6 +350,7 @@ def main() -> None:
                             f"  Stiction : roll={stict_roll:.2f} deg, pitch={stict_pitch:.2f} deg\n"
                             f"  True Zero: roll_trim={roll_trim:+.3f} deg, pitch_trim={pitch_trim:+.3f} deg\n"
                             f"  Signs    : invert_x={inv_x}, invert_y={inv_y}, swap_xy={sw_xy}\n"
+                            f"  Saved to : {summary_path}\n"
                             "  Next: recenter ball, press 'v' (5s drift check), then 's' (save).\n"
                         )
                     else:
