@@ -304,8 +304,8 @@ class StatusBanner(tk.Frame):
     }
 
     def __init__(self, parent: tk.Misc, initial: str = "INITIALIZING") -> None:
-        super().__init__(parent, bg=THEME["panel"], padx=8, pady=(8, 2))
-        self.pack(fill=tk.X)
+        super().__init__(parent, bg=THEME["panel"])
+        self.pack(fill=tk.X, padx=8, pady=(8, 2))
         self._lbl = tk.Label(
             self,
             text=initial,
