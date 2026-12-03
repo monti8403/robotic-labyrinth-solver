@@ -7,8 +7,11 @@ No Tk root is instantiated at import time so headless unit tests remain clean.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+import threading
+import time
 import tkinter as tk
-from typing import Callable, Dict, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -78,17 +81,88 @@ def map_canvas_to_image_xy(
     return (ix, iy)
 
 
+@dataclass(frozen=True)
+class CapturedFrame:
+    """Latest frame snapshot produced by ThreadedCamera."""
+
+    seq: int
+    frame: np.ndarray
+    t_start: float
+    t_end: float
+
+    @property
+    def capture_ms(self) -> float:
+        return (self.t_end - self.t_start) * 1000.0
+
+
+class ThreadedCamera:
+    """Background daemon frame reader so cap.read() never stalls the Tkinter main thread."""
+
+    def __init__(self, cap: Any) -> None:
+        self._cap = cap
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._seq = 0
+        self._latest: Optional[CapturedFrame] = None
+        self._released = False
+        self._thread = threading.Thread(target=self._reader_loop, name="ThreadedCamera", daemon=True)
+        self._thread.start()
+
+    def _reader_loop(self) -> None:
+        while not self._stop_event.is_set():
+            t0 = time.perf_counter()
+            ok, frame = self._cap.read()
+            t1 = time.perf_counter()
+            if ok and frame is not None:
+                with self._lock:
+                    self._seq += 1
+                    self._latest = CapturedFrame(seq=self._seq, frame=frame, t_start=t0, t_end=t1)
+            else:
+                time.sleep(0.005)
+
+    def get_latest(self, last_seq: int = -1) -> Optional[CapturedFrame]:
+        """Return the latest frame if newer than last_seq, else None (non-blocking)."""
+        with self._lock:
+            if self._latest is None or self._latest.seq == last_seq:
+                return None
+            return self._latest
+
+    def stop_and_release(self, join_timeout: float = 1.5) -> None:
+        """Stop reader thread and release the underlying VideoCapture cleanly (idempotent)."""
+        if self._released:
+            return
+        self._released = True
+        self._stop_event.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=join_timeout)
+        try:
+            self._cap.release()
+        except Exception:
+            pass
+
+
 def configure_root(
     root: tk.Tk,
     title: str,
     geometry: str = "1360x820",
     min_size: Tuple[int, int] = (900, 560),
+    defer_show: bool = False,
 ) -> None:
     """Configure dark root window geometry and minimum size."""
+    if defer_show:
+        root.withdraw()
     root.title(title)
     root.geometry(geometry)
     root.minsize(min_size[0], min_size[1])
     root.configure(bg=THEME["bg"])
+
+
+def present_window(root: tk.Tk) -> None:
+    """Realize layout before mapping the window so all widgets appear together atomically."""
+    root.update_idletasks()
+    root.deiconify()
+    root.lift()
+    root.focus_force()
 
 
 def make_paned(parent: tk.Misc, orient: str = tk.HORIZONTAL) -> tk.PanedWindow:
@@ -122,6 +196,10 @@ class VideoPane(tk.Frame):
         self._img_h = 0
         self._photo: Optional[ImageTk.PhotoImage] = None
         self._item_id: Optional[int] = None
+        self._last_subtitle: str = subtitle
+        self._last_offset: Optional[Tuple[int, int]] = None
+        self._last_bgr: Optional[np.ndarray] = None
+        self._resize_job: Optional[str] = None
 
         hdr = tk.Frame(self, bg=THEME["card"], height=26)
         hdr.pack(fill=tk.X, side=tk.TOP)
@@ -151,11 +229,23 @@ class VideoPane(tk.Frame):
             self.canvas.bind("<Button-1>", self._handle_click)
 
     def set_subtitle(self, text: str) -> None:
+        if text == self._last_subtitle:
+            return
+        self._last_subtitle = text
         self._sub_lbl.configure(text=text)
 
     def _on_resize(self, event: tk.Event) -> None:  # type: ignore[type-arg]
         self._canvas_w = max(1, int(event.width))
         self._canvas_h = max(1, int(event.height))
+        if self._last_bgr is not None:
+            if self._resize_job is not None:
+                self.after_cancel(self._resize_job)
+            self._resize_job = self.after(25, self._redraw_last)
+
+    def _redraw_last(self) -> None:
+        self._resize_job = None
+        if self._last_bgr is not None:
+            self.update_frame(self._last_bgr)
 
     def _handle_click(self, event: tk.Event) -> None:  # type: ignore[type-arg]
         if self._on_click is None or self._img_w <= 0 or self._img_h <= 0:
@@ -174,17 +264,23 @@ class VideoPane(tk.Frame):
     def update_frame(self, bgr: np.ndarray) -> None:
         if bgr is None or bgr.size == 0:
             return
+        self._last_bgr = bgr
         ih, iw = bgr.shape[:2]
         self._img_w, self._img_h = iw, ih
         draw_w, draw_h, off_x, off_y, _ = compute_letterbox(self._canvas_w, self._canvas_h, iw, ih)
-        interp = cv2.INTER_AREA if draw_w < iw else cv2.INTER_LINEAR
-        resized = cv2.resize(bgr, (draw_w, draw_h), interpolation=interp)
+        if draw_w == iw and draw_h == ih:
+            resized = bgr
+        else:
+            resized = cv2.resize(bgr, (draw_w, draw_h), interpolation=cv2.INTER_LINEAR)
         rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
         self._photo = ImageTk.PhotoImage(image=Image.fromarray(rgb))
         if self._item_id is None:
             self._item_id = self.canvas.create_image(off_x, off_y, anchor=tk.NW, image=self._photo)
+            self._last_offset = (off_x, off_y)
         else:
-            self.canvas.coords(self._item_id, off_x, off_y)
+            if (off_x, off_y) != self._last_offset:
+                self.canvas.coords(self._item_id, off_x, off_y)
+                self._last_offset = (off_x, off_y)
             self.canvas.itemconfigure(self._item_id, image=self._photo)
 
 
@@ -202,11 +298,25 @@ class ScrollableSidePanel(tk.Frame):
 
         self.body = tk.Frame(self._canvas, bg=THEME["panel"])
         self._win_id = self._canvas.create_window((0, 0), window=self.body, anchor=tk.NW)
+        self._last_bbox: Optional[Tuple[int, int, int, int]] = None
+        self._last_canvas_w: int = 0
 
-        self.body.bind("<Configure>", lambda _e: self._canvas.configure(scrollregion=self._canvas.bbox("all")))
-        self._canvas.bind("<Configure>", lambda e: self._canvas.itemconfigure(self._win_id, width=e.width))
-        self._canvas.bind("<Enter>", lambda _e: self._canvas.bind_all("<MouseWheel>", self._on_wheel))
-        self._canvas.bind("<Leave>", lambda _e: self._canvas.unbind_all("<MouseWheel>"))
+        self.body.bind("<Configure>", self._on_body_configure)
+        self._canvas.bind("<Configure>", self._on_canvas_configure)
+        self.bind("<Enter>", lambda _e: self._canvas.bind_all("<MouseWheel>", self._on_wheel))
+        self.bind("<Leave>", lambda _e: self._canvas.unbind_all("<MouseWheel>"))
+
+    def _on_body_configure(self, _event: tk.Event) -> None:  # type: ignore[type-arg]
+        bbox = self._canvas.bbox("all")
+        if bbox is not None and bbox != self._last_bbox:
+            self._last_bbox = bbox
+            self._canvas.configure(scrollregion=bbox)
+
+    def _on_canvas_configure(self, event: tk.Event) -> None:  # type: ignore[type-arg]
+        w = int(event.width)
+        if w != self._last_canvas_w:
+            self._last_canvas_w = w
+            self._canvas.itemconfigure(self._win_id, width=w)
 
     def _on_wheel(self, event: tk.Event) -> None:  # type: ignore[type-arg]
         delta = int(-1 * (event.delta / 120)) if event.delta else 0
@@ -227,16 +337,25 @@ class Card(tk.Frame):
             pady=8,
         )
         self.pack(fill=tk.X, padx=8, pady=(6, 2))
-        tk.Label(
+        self._title_txt = title.upper()
+        self._title_lbl = tk.Label(
             self,
-            text=title.upper(),
+            text=self._title_txt,
             bg=THEME["card"],
             fg=THEME["accent"],
             font=("Segoe UI", 8, "bold"),
             anchor=tk.W,
-        ).pack(fill=tk.X, pady=(0, 6))
+        )
+        self._title_lbl.pack(fill=tk.X, pady=(0, 6))
         self.body = tk.Frame(self, bg=THEME["card"])
         self.body.pack(fill=tk.X)
+
+    def set_title(self, title: str) -> None:
+        up = title.upper()
+        if up == self._title_txt:
+            return
+        self._title_txt = up
+        self._title_lbl.configure(text=up)
 
 
 def make_button(
@@ -306,6 +425,7 @@ class StatusBanner(tk.Frame):
     def __init__(self, parent: tk.Misc, initial: str = "INITIALIZING") -> None:
         super().__init__(parent, bg=THEME["panel"])
         self.pack(fill=tk.X, padx=8, pady=(8, 2))
+        self._last_state: Tuple[str, str] = (initial, "muted")
         self._lbl = tk.Label(
             self,
             text=initial,
@@ -318,6 +438,10 @@ class StatusBanner(tk.Frame):
         self._lbl.pack(fill=tk.X)
 
     def set(self, text: str, tone: str = "muted") -> None:
+        state = (text, tone)
+        if state == self._last_state:
+            return
+        self._last_state = state
         bg_c, fg_c = self._TONES.get(tone, self._TONES["muted"])
         self._lbl.configure(text=text, bg=bg_c, fg=fg_c)
 
@@ -329,7 +453,8 @@ class TelemetryGrid(tk.Frame):
         super().__init__(parent, bg=THEME["card"])
         self.pack(fill=tk.X)
         self._vars: Dict[str, tk.StringVar] = {}
-        self.columnconfigure(0, weight=1)
+        self._last_vals: Dict[str, str] = {}
+        self.columnconfigure(0, weight=0)
         self.columnconfigure(1, weight=1)
         for idx, k in enumerate(keys):
             tk.Label(
@@ -339,9 +464,10 @@ class TelemetryGrid(tk.Frame):
                 fg=THEME["muted"],
                 font=FONT_UI,
                 anchor=tk.W,
-            ).grid(row=idx, column=0, sticky=tk.W, pady=1)
+            ).grid(row=idx, column=0, sticky=tk.W, pady=1, padx=(0, 8))
             var = tk.StringVar(value="--")
             self._vars[k] = var
+            self._last_vals[k] = "--"
             tk.Label(
                 self,
                 textvariable=var,
@@ -349,11 +475,13 @@ class TelemetryGrid(tk.Frame):
                 fg=THEME["fg"],
                 font=FONT_MONO_BOLD,
                 anchor=tk.E,
-            ).grid(row=idx, column=1, sticky=tk.E, pady=1)
+            ).grid(row=idx, column=1, sticky=tk.EW, pady=1)
 
     def set(self, key: str, value: str) -> None:
-        if key in self._vars:
-            self._vars[key].set(value)
+        if key not in self._vars or self._last_vals.get(key) == value:
+            return
+        self._last_vals[key] = value
+        self._vars[key].set(value)
 
 
 class LegendCard(Card):

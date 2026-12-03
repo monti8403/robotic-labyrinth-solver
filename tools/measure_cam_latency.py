@@ -30,9 +30,11 @@ from src.main import open_camera
 from src.ui_tk import (
     FONT_UI,
     THEME,
+    ThreadedCamera,
     VideoPane,
     configure_root,
     make_button,
+    present_window,
 )
 
 
@@ -43,13 +45,13 @@ def main() -> None:
     args = parser.parse_args()
 
     cfg = SystemConfig.load(args.config)
-    cap = open_camera(cfg, args.camera)
+    cam = ThreadedCamera(open_camera(cfg, args.camera))
 
     out_path = ROOT / "logs" / "cam_latency_probe.png"
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     root = tk.Tk()
-    configure_root(root, "Robotic Labyrinth — Optical Camera Latency Probe", "960x740", (640, 480))
+    configure_root(root, "Robotic Labyrinth — Optical Camera Latency Probe", "960x740", (640, 480), defer_show=True)
 
     top_bar = tk.Frame(root, bg="#0B0F17", highlightbackground=THEME["border"], highlightthickness=1, pady=12)
     top_bar.pack(fill=tk.X, padx=10, pady=(10, 6))
@@ -76,6 +78,7 @@ def main() -> None:
 
     frozen = False
     latest_frame: Optional[np.ndarray] = None
+    last_frame_seq = -1
     latest_ms = 0.0
     t0 = time.perf_counter()
 
@@ -130,26 +133,28 @@ def main() -> None:
     root.bind("<KeyPress>", on_key)
 
     def tick() -> None:
-        nonlocal latest_frame, latest_ms
+        nonlocal latest_frame, last_frame_seq, latest_ms
         if not running:
             return
         if not frozen:
-            ok, frame = cap.read()
-            if ok and frame is not None:
-                latest_frame = frame
-                latest_ms = (time.perf_counter() - t0) * 1000.0
-                clock_var.set(f"{latest_ms:08.1f} ms")
-                video_pane.set_subtitle(f"{frame.shape[1]}x{frame.shape[0]}")
-                video_pane.update_frame(frame)
+            latest_ms = (time.perf_counter() - t0) * 1000.0
+            clock_var.set(f"{latest_ms:08.1f} ms")
+            captured = cam.get_latest(last_frame_seq)
+            if captured is not None:
+                last_frame_seq = captured.seq
+                latest_frame = captured.frame
+                video_pane.set_subtitle(f"{latest_frame.shape[1]}x{latest_frame.shape[0]}")
+                video_pane.update_frame(latest_frame)
         if running:
             root.after(10, tick)
 
+    present_window(root)
     root.after(10, tick)
     try:
         root.mainloop()
     finally:
         running = False
-        cap.release()
+        cam.stop_and_release()
         try:
             root.destroy()
         except tk.TclError:

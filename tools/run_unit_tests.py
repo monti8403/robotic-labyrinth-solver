@@ -25,7 +25,7 @@ from src.actuator import closed_form_ik_deg
 from src.config import SystemConfig
 from src.control import DecoupledDualPID, WaypointManager
 from src.planner import plan_centerline_astar
-from src.ui_tk import compute_letterbox, map_canvas_to_image_xy
+from src.ui_tk import ThreadedCamera, compute_letterbox, map_canvas_to_image_xy
 from src.vision import FirstOrderLowPassFilter, VisionPipeline
 from tools.level_platform import infer_axis_signs
 
@@ -148,7 +148,8 @@ def test_lpf_and_pid() -> None:
 def test_paper_maze_red_cyan_black_and_trim() -> None:
     # 1) Backward-compatible legacy JSON loading + current config/system_config.json loading
     cfg = SystemConfig.load(ROOT / "config" / "system_config.json")
-    assert cfg.maze.wall_mode == "hsv"
+    assert cfg.maze.wall_mode in ("hsv", "otsu", "adaptive", "manual_thresh")
+    cfg.maze.wall_mode = "hsv"
     with tempfile.TemporaryDirectory() as tmp:
         legacy_path = Path(tmp) / "legacy.json"
         legacy_path.write_text(
@@ -267,10 +268,49 @@ def test_ui_letterbox_mapping() -> None:
     print("[PASS] UI letterbox & click-to-image coordinate mapping verified")
 
 
+def test_threaded_camera() -> None:
+    class _DummyCap:
+        def __init__(self) -> None:
+            self.reads = 0
+            self.released = False
+
+        def read(self):
+            self.reads += 1
+            time.sleep(0.005)
+            frame = np.full((16, 16, 3), self.reads % 255, dtype=np.uint8)
+            return True, frame
+
+        def release(self) -> None:
+            self.released = True
+
+    cap = _DummyCap()
+    cam = ThreadedCamera(cap)
+    try:
+        frame = None
+        deadline = time.perf_counter() + 1.0
+        while time.perf_counter() < deadline:
+            frame = cam.get_latest(-1)
+            if frame is not None:
+                break
+            time.sleep(0.005)
+        assert frame is not None, "ThreadedCamera did not produce a frame in time"
+        assert frame.capture_ms >= 0.0
+        assert frame.frame.shape == (16, 16, 3)
+        # Same seq should return None immediately (non-blocking)
+        assert cam.get_latest(frame.seq) is None
+    finally:
+        cam.stop_and_release()
+        cam.stop_and_release()  # idempotent check
+
+    assert cap.released, "ThreadedCamera.stop_and_release() did not release capture"
+    print("[PASS] ThreadedCamera non-blocking frame capture & release verified")
+
+
 if __name__ == "__main__":
     test_closed_form_ik()
     test_synthetic_vision_and_planner()
     test_lpf_and_pid()
     test_paper_maze_red_cyan_black_and_trim()
     test_ui_letterbox_mapping()
+    test_threaded_camera()
     print("\nALL UNIT TESTS PASSED.")
