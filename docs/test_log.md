@@ -102,3 +102,12 @@ Verified `src/actuator.py` (`EnricoESP32Actuator`) against live `Labirinto_ESP32
   - Pure PC processing (`t_total_pc_ms - t_capture_ms`): mean **`4.47 ms`**, p95 **`5.53 ms`** (total frame-to-command `t_total_pc_ms` mean **`44.79 ms`**).
   - `uart_ack_rtt_ms` (`N = 1,111`): mean **`50.17 ms`**, p95 **`63.37 ms`** *(reflects next-frame polling cadence in `src/main.py`; true synchronous ESP32 ACK RTT is `4.60 ms` mean per §1.1.3)*.
   - Ball tracking & progression: `ball_found = 359 / 1,457` frames (`failsafe_frames = 1,045`), reached `wp_idx` `1 → 4`.
+
+---
+
+## Session 3 — 2026-12-04 (Smartphone USB-C Camera Evaluation: Samsung S23 + DroidCam v7)
+Evaluated replacing `GENERAL WEBCAM` with a Samsung Galaxy S23 connected over USB-C (`adb forward tcp:4747 tcp:4747`, DroidCam Client v7) to assess potential FPS/reliability gains:
+- **OpenCV backend:** `CAP_DSHOW` raised an exception on the virtual camera (`index=1`); `CAP_ANY` (`MSMF`) opened cleanly (`src/main.py:open_camera` updated with `CAP_DSHOW -> CAP_ANY` fallback).
+- **Sustained frame cadence (`1280×720`, `N=150`):** `24.48 FPS` (`dt_mean = 40.86 ms`, `dt_std = 6.02 ms`, `dt_p95 = 48.89 ms`, `dt_max = 62.12 ms`; initial 90-frame burst `30.15 FPS`).
+- **Frame content issue:** `DroidCam Video` (`MSMF`) delivered an empty solid-green YUV buffer (`(0,0,0)` YUV) to OpenCV at both `1280×720` and `640×480` despite `ESTABLISHED` USB/ADB forwarding.
+- **Decision:** Retain **`GENERAL WEBCAM`** (`CAP_DSHOW`, `20.38 FPS`, negligible radial distortion, zero setup). The earlier USB hang between scripts was resolved by `ThreadedCamera.stop_and_release()` (`src/ui_tk.py`).

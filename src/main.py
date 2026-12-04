@@ -46,8 +46,9 @@ def open_camera(cfg: SystemConfig, camera_override: Optional[int] = None) -> cv2
     idx = cfg.camera.index if camera_override is None else camera_override
     api = cv2.CAP_DSHOW if cfg.camera.use_dshow else cv2.CAP_ANY
     cap = cv2.VideoCapture(idx, api)
-    if not cap.isOpened() and not cfg.camera.use_dshow:
-        cap = cv2.VideoCapture(idx)
+    if not cap.isOpened():
+        cap.release()
+        cap = cv2.VideoCapture(idx, cv2.CAP_ANY)
     if not cap.isOpened():
         raise RuntimeError(
             f"Could not open webcam at index {idx} (use_dshow={cfg.camera.use_dshow}). "
