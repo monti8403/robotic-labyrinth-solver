@@ -1,5 +1,7 @@
 # MATLAB simulation e0r2: ball, PID and servo commands on the real hardware model
 
+> **Status: draft, still to be reviewed.** The model, its calibration and the suggested gains have not been reviewed by the team yet. Treat the numbers below as preliminary, not as final tuning values.
+
 Owner: Enrico Ganora (Hardware & Integration). Branch `exp/2026-12-02-pid-simulation`, built on `exp/2026-12-02-paper-maze-e2e`.
 Script: `simulazione_labirinto_e0r2.m` (MATLAB R2026a, about 1 minute with F5). Figures: `figure_e0r2/`.
 Code comments and figure labels are in Italian; this document is the English summary.
