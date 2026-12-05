@@ -111,3 +111,28 @@ Evaluated replacing `GENERAL WEBCAM` with a Samsung Galaxy S23 connected over US
 - **Sustained frame cadence (`1280×720`, `N=150`):** `24.48 FPS` (`dt_mean = 40.86 ms`, `dt_std = 6.02 ms`, `dt_p95 = 48.89 ms`, `dt_max = 62.12 ms`; initial 90-frame burst `30.15 FPS`).
 - **Frame content issue:** `DroidCam Video` (`MSMF`) delivered an empty solid-green YUV buffer (`(0,0,0)` YUV) to OpenCV at both `1280×720` and `640×480` despite `ESTABLISHED` USB/ADB forwarding.
 - **Decision:** Retain **`GENERAL WEBCAM`** (`CAP_DSHOW`, `20.38 FPS`, negligible radial distortion, zero setup). The earlier USB hang between scripts was resolved by `ThreadedCamera.stop_and_release()` (`src/ui_tk.py`).
+
+---
+
+## Procedure — Total Command-to-Vision Delay (Tilt-Step Test, `tools/test_step_latency.py`)
+*Added 2026-12-05 by Krystian Adrian Maron (`feat/validation-step-latency`). Results: **TBD (to be measured)**.*
+
+**What it measures.** Per trial, `delay_ms` = PC arrival time of the first webcam frame in which a user-selected ROI on the platform edge changes beyond its measured noise, minus the time the `T` step command was written. It includes serial + ESP32 + PWM period + servo + mechanics + camera exposure/readout + USB/driver, and does **not** separate camera latency from servo latency. Single-trial resolution is limited by the frame period; the random 1–2 s hold before each step de-correlates the command from the camera phase, so the mean over many trials is the meaningful figure.
+
+**Prerequisites.** Ball **removed** from the plate; SW1 closed; ESP32 `e0r2` on `COM7` (`tarato=1`, `ik_ok=1`); webcam index `1` mounted in its run position; same lighting/exposure as the closed-loop run.
+
+**Offline self-check (no hardware):** `python tools/test_step_latency.py --selftest` → `SELFTEST PASSED.`
+
+**Bench run:** `python tools/test_step_latency.py --port COM7 --camera 1`
+1. Drag a box on a sharp feature of the platform edge (marker or edge); ENTER. If no motion is detected, fix a small tall object (a few cm) on the plate edge and select it.
+2. Press `r` in the live window to arm PWM and start. `SPACE`, `q`, `ESC` or closing the window with the X button = stop PWM and end the run; the CSV of the completed trials is written.
+3. Default: `±3.0°` steps from trim, 10 trials per (roll/pitch × up/down) = 40 trials, threshold = noise mean + 6·std (floor 2.0 gray levels), timeout 1.5 s.
+
+**Outputs (`logs/`):** `step_latency_<stamp>.csv` (one row per trial: `trial, axis, direction, delta_deg, t_cmd_s, ack_rtt_ms, t_frame_s, delay_ms, frames_after_cmd, frames_skipped, baseline_n, noise_mean, noise_std, threshold, peak_score, detected, valid, note`), `step_latency_<stamp>_summary.txt` (settings, seed, ROI, per-group N / misses / invalid / mean / std / p95 / max) and `step_latency_<stamp>_evidence.png` (ROI before | after | 4× difference for the first detected trial). A detection is accepted only when two consecutive frames are above threshold; `delay_ms` is the arrival time of the first of them, i.e. a threshold-crossing time that depends on ROI, step size and `k`. `valid=0` trials are excluded from the statistics; `note` lists every reason, separated by `;`: `pre_trigger` (something moved in the ROI during the hold), `few_baseline` / `no_baseline_frames` (fewer than 5 noise samples), `frame_drop` (a camera frame was lost between command and detection, which would bias the delay by one frame period), `send_stall` (the command loop paused for more than 2 command periods). `detected=0` with `note=timeout` = no motion seen within the timeout. `ack_rtt_ms` is polled inside the detection loop and is therefore an upper bound, not comparable with the synchronous `4.60 ms` ACK RTT of §1.1.3.
+
+| Group | N | Misses | Mean [ms] | Std [ms] | P95 [ms] | Max [ms] | CSV |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| roll / up | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
+| roll / down | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
+| pitch / up | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
+| pitch / down | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
