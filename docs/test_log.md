@@ -111,6 +111,7 @@ Evaluated replacing `GENERAL WEBCAM` with a Samsung Galaxy S23 connected over US
 - **Sustained frame cadence (`1280×720`, `N=150`):** `24.48 FPS` (`dt_mean = 40.86 ms`, `dt_std = 6.02 ms`, `dt_p95 = 48.89 ms`, `dt_max = 62.12 ms`; initial 90-frame burst `30.15 FPS`).
 - **Frame content issue:** `DroidCam Video` (`MSMF`) delivered an empty solid-green YUV buffer (`(0,0,0)` YUV) to OpenCV at both `1280×720` and `640×480` despite `ESTABLISHED` USB/ADB forwarding.
 - **Decision:** Retain **`GENERAL WEBCAM`** (`CAP_DSHOW`, `20.38 FPS`, negligible radial distortion, zero setup). The earlier USB hang between scripts was resolved by `ThreadedCamera.stop_and_release()` (`src/ui_tk.py`).
+- **2026-12-06 `CAP_DSHOW` codec/buffer check (`index=1`, `N=45`):** Already defaults to `'MJPG'` at `1280×720` (`20.39 FPS`, `dt=49.05 ms`, `p95=60.22 ms`); `CAP_PROP_BUFFERSIZE=1` is ignored (`-1`); hardware caps cadence at `~20.4–20.5 FPS` even at `640×360` (`20.52 FPS`); manual exposure `-5`/`-6` tightens `p95` to `49.63–50.39 ms`.
 
 ---
 
