@@ -7,6 +7,7 @@ Usage:
 
 from __future__ import annotations
 
+import csv
 import json
 import math
 import sys
@@ -24,9 +25,10 @@ if str(ROOT) not in sys.path:
 from src.actuator import closed_form_ik_deg
 from src.config import SystemConfig
 from src.control import DecoupledDualPID, WaypointManager
+from src.logger import CSV_COLUMNS, RunLogger
 from src.planner import plan_centerline_astar
 from src.ui_tk import ThreadedCamera, compute_letterbox, map_canvas_to_image_xy
-from src.vision import FirstOrderLowPassFilter, VisionPipeline
+from src.vision import FirstOrderLowPassFilter, VisionPipeline, step_ball_filter
 from tools.level_platform import infer_axis_signs
 
 
@@ -306,6 +308,91 @@ def test_threaded_camera() -> None:
     print("[PASS] ThreadedCamera non-blocking frame capture & release verified")
 
 
+def test_ball_reacquisition_no_velocity_spike() -> None:
+    lpf = FirstOrderLowPassFilter(cutoff_hz=4.5)
+    dt = 0.048
+    prev_found = False
+
+    for x_mm in (50.0, 52.5, 55.0):
+        _, _, vx, vy = step_ball_filter(lpf, True, x_mm, 50.0, dt, prev_found)
+        prev_found = True
+
+    # Brief loss (< 500 ms failsafe timeout) for 4 frames while ball rolls 100 mm
+    for _ in range(4):
+        fx, fy, vx, vy = step_ball_filter(lpf, False, 0.0, 0.0, dt, prev_found)
+        prev_found = False
+        assert vx == 0.0 and vy == 0.0
+
+    # Re-acquire: must reset filter and emit zero velocity instead of ~2000+ mm/s spike
+    fx, fy, vx, vy = step_ball_filter(lpf, True, 155.0, 50.0, dt, prev_found)
+    prev_found = True
+    assert abs(fx - 155.0) < 1e-9 and abs(fy - 50.0) < 1e-9
+    assert vx == 0.0 and vy == 0.0, f"Expected zero velocity on re-acquisition, got ({vx}, {vy})"
+
+    # Subsequent consecutive frame produces normal finite velocity
+    _, _, vx_next, vy_next = step_ball_filter(lpf, True, 157.0, 50.0, dt, prev_found)
+    assert 0.0 < vx_next < 200.0 and abs(vy_next) < 1e-6
+
+    # Large frame gap (> 0.25 s) must also reset velocity
+    _, _, vx_gap, vy_gap = step_ball_filter(lpf, True, 180.0, 50.0, 0.40, prev_found)
+    assert vx_gap == 0.0 and vy_gap == 0.0
+    print("[PASS] Ball re-acquisition & large-dt gap reset eliminates false velocity spikes")
+
+
+def test_black_ball_with_black_otsu_walls() -> None:
+    cfg = SystemConfig()
+    cfg.maze.wall_mode = "otsu"
+    cfg.ball_hsv.h_low, cfg.ball_hsv.h_high = 0, 180
+    cfg.ball_hsv.s_low, cfg.ball_hsv.s_high = 0, 232
+    cfg.ball_hsv.v_low, cfg.ball_hsv.v_high = 0, 66
+    cfg.ball_hsv.min_area_px = 150
+    cfg.ball_hsv.min_circularity = 0.5
+
+    sz = cfg.board.rectified_px
+    board = np.full((sz, sz, 3), (220, 225, 230), dtype=np.uint8)
+    # Matte black outer walls + internal baffle
+    cv2.rectangle(board, (0, 0), (sz - 1, sz - 1), (20, 20, 20), 14)
+    cv2.rectangle(board, (160, 10), (176, 340), (20, 20, 20), -1)
+    # Circular matte black ball at (80, 80)
+    cv2.circle(board, (80, 80), 17, (18, 18, 18), -1)
+
+    vision = VisionPipeline(cfg)
+    maze = vision.segment_maze(board, mask_out_ball=True)
+    assert maze.walls_bin_px[150, 168] == 255, "Black Otsu wall was erased by black ball_hsv mask!"
+    assert maze.walls_bin_px[80, 80] == 0, "Circular black ball was not masked out of Otsu walls"
+    assert np.any(maze.occupancy_grid == 1) and np.any(maze.occupancy_grid == 0)
+    print("[PASS] Black ball contour masking preserves matte-black Otsu maze walls")
+
+
+def test_logger_csv_timing_columns() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        logger = RunLogger(tmp, prefix="test_timing")
+        base_row = {col: 0.0 for col in CSV_COLUMNS}
+        base_row["dt_ms"] = 48.0
+        base_row["ball_found"] = 1
+        base_row["wp_idx"] = 1
+        base_row["failsafe"] = 0
+        logger.log(base_row)
+        logger.log(base_row)
+        summary = logger.close_and_summarize()
+        assert "t_frame_to_cmd_ms" in summary
+        with logger.csv_path.open("r", encoding="utf-8") as fp:
+            reader = csv.DictReader(fp)
+            assert reader.fieldnames == CSV_COLUMNS
+            for required in (
+                "t_s",
+                "t_capture_ms",
+                "t_queue_ms",
+                "t_ball_ms",
+                "t_proc_ms",
+                "t_frame_to_cmd_ms",
+                "t_total_pc_ms",
+                "uart_ack_rtt_ms",
+            ):
+                assert required in (reader.fieldnames or []), f"Missing CSV column: {required}"
+    print("[PASS] RunLogger CSV timing columns & MATLAB backward compatibility verified")
+
+
 if __name__ == "__main__":
     test_closed_form_ik()
     test_synthetic_vision_and_planner()
@@ -313,4 +400,7 @@ if __name__ == "__main__":
     test_paper_maze_red_cyan_black_and_trim()
     test_ui_letterbox_mapping()
     test_threaded_camera()
+    test_ball_reacquisition_no_velocity_spike()
+    test_black_ball_with_black_otsu_walls()
+    test_logger_csv_timing_columns()
     print("\nALL UNIT TESTS PASSED.")

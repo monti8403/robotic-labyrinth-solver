@@ -75,6 +75,25 @@ class FirstOrderLowPassFilter:
         return fx, fy, vx, vy
 
 
+def step_ball_filter(
+    lpf: FirstOrderLowPassFilter,
+    found: bool,
+    x_mm: float,
+    y_mm: float,
+    dt_s: float,
+    prev_found: bool,
+    max_dt_s: float = 0.25,
+) -> Tuple[float, float, float, float]:
+    """Update LPF on a new frame, resetting on re-acquisition after any missed frame
+    or large frame gap so brief tracking losses never produce false velocity spikes.
+    """
+    if not found:
+        return (lpf._pos[0], lpf._pos[1], 0.0, 0.0) if lpf._pos is not None else (0.0, 0.0, 0.0, 0.0)
+    if (not prev_found) or (dt_s > max_dt_s):
+        lpf.reset()
+    return lpf.update(x_mm, y_mm, dt_s)
+
+
 @dataclass
 class BallDetection:
     found: bool
@@ -221,9 +240,18 @@ class VisionPipeline:
         marker_m = cv2.dilate(marker_m, self._kernel_3, iterations=1)
         walls_bin = cv2.bitwise_and(walls_bin, cv2.bitwise_not(marker_m))
         if mask_out_ball and mode != "hsv":
-            ball_m = hsv_mask(hsv, self.cfg.ball_hsv)
-            ball_m = cv2.dilate(ball_m, self._kernel_5, iterations=2)
-            walls_bin = cv2.bitwise_and(walls_bin, cv2.bitwise_not(ball_m))
+            det, _ = self.detect_ball(rectified_bgr)
+            if det.found:
+                r_cfg = int(round(self.cfg.maze.ball_radius_mm * self.cfg.board.px_per_mm))
+                r_est = int(round(math.sqrt(max(det.area_px, 1.0) / math.pi)))
+                r_px = max(r_cfg, r_est) + 3
+                cv2.circle(
+                    walls_bin,
+                    (int(round(det.x_px)), int(round(det.y_px))),
+                    r_px,
+                    0,
+                    -1,
+                )
 
         # Morphology aligned with course slides: Opening (remove isolated noise), then Closing (bridge gaps)
         walls_bin = cv2.morphologyEx(walls_bin, cv2.MORPH_OPEN, self._kernel_3)
@@ -275,11 +303,20 @@ class VisionPipeline:
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self._kernel_3)
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self._kernel_5)
 
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        contours, hierarchy = cv2.findContours(mask, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
         best: Optional[BallDetection] = None
         best_score = -1.0
 
-        for cnt in contours:
+        hier = hierarchy[0] if hierarchy is not None else None
+        for idx, cnt in enumerate(contours):
+            if hier is not None:
+                depth = 0
+                parent = int(hier[idx][3])
+                while parent != -1:
+                    depth += 1
+                    parent = int(hier[parent][3])
+                if depth % 2 == 1:
+                    continue
             area = cv2.contourArea(cnt)
             if not (self.cfg.ball_hsv.min_area_px <= area <= self.cfg.ball_hsv.max_area_px):
                 continue

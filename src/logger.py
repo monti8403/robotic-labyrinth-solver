@@ -1,4 +1,15 @@
-"""Real experimental CSV latency and closed-loop telemetry profiler for Delivery 3."""
+"""Real experimental CSV latency and closed-loop telemetry profiler for Delivery 3.
+
+Timing column definitions (PC clock):
+- t_s: reader-thread cap.read() start relative to run start (t_s + t_capture_ms/1000 = frame arrival in PC RAM)
+- t_capture_ms: cap.read() blocking wait in ThreadedCamera (NOT optical camera latency)
+- t_queue_ms: thread handoff wait from frame arrival in RAM to main-loop pickup
+- t_rectify_ms, t_ball_ms, t_filter_ms, t_control_ms, t_uart_write_ms: per-stage PC timings
+- t_proc_ms: pure PC processing time from pickup to UART write
+- t_frame_to_cmd_ms: true PC latency from frame arrival in RAM to UART write (t_queue_ms + t_proc_ms)
+- t_total_pc_ms: total elapsed time from cap.read() start to UART write (t_s + t_total_pc_ms/1000 = UART write time)
+- uart_ack_rtt_ms: bounded post-send hardware ACK RTT (for EnricoESP32Actuator)
+"""
 
 from __future__ import annotations
 
@@ -14,11 +25,14 @@ CSV_COLUMNS = [
     "t_s",
     "dt_ms",
     "t_capture_ms",
+    "t_queue_ms",
     "t_rectify_ms",
     "t_ball_ms",
     "t_filter_ms",
     "t_control_ms",
     "t_uart_write_ms",
+    "t_proc_ms",
+    "t_frame_to_cmd_ms",
     "t_total_pc_ms",
     "uart_ack_rtt_ms",
     "ball_found",
@@ -51,11 +65,14 @@ class RunLogger:
             for k in (
                 "dt_ms",
                 "t_capture_ms",
+                "t_queue_ms",
                 "t_rectify_ms",
                 "t_ball_ms",
                 "t_filter_ms",
                 "t_control_ms",
                 "t_uart_write_ms",
+                "t_proc_ms",
+                "t_frame_to_cmd_ms",
                 "t_total_pc_ms",
                 "uart_ack_rtt_ms",
             )
@@ -82,8 +99,15 @@ class RunLogger:
                 f"{np.percentile(arr, 95):>10.2f} {arr.max():>10.2f}"
             )
         if self._samples["dt_ms"]:
-            fps = 1000.0 / float(np.mean(self._samples["dt_ms"]))
-            lines.append(f"Effective Measured FPS: {fps:.2f} Hz")
+            mean_dt = float(np.mean(self._samples["dt_ms"]))
+            if mean_dt > 0.0:
+                fps = 1000.0 / mean_dt
+                lines.append(f"Effective Measured FPS: {fps:.2f} Hz")
+        lines.append(
+            "Note: t_capture_ms = cap.read() wait (not optical latency); "
+            "t_frame_to_cmd_ms = RAM-arrival-to-UART latency; "
+            "uart_ack_rtt_ms = bounded post-send ACK RTT."
+        )
         summary = "\n".join(lines)
         print(summary)
         return summary

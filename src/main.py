@@ -19,7 +19,7 @@ from typing import Optional, Tuple
 import cv2
 import numpy as np
 
-from .actuator import create_actuator
+from .actuator import EnricoESP32Actuator, create_actuator
 from .config import DEFAULT_CONFIG_PATH, SystemConfig
 from .control import DecoupledDualPID, WaypointManager
 from .logger import RunLogger
@@ -39,7 +39,7 @@ from .ui_tk import (
     make_paned,
     present_window,
 )
-from .vision import FirstOrderLowPassFilter, MazeMap, VisionPipeline
+from .vision import FirstOrderLowPassFilter, MazeMap, VisionPipeline, step_ball_filter
 
 
 def open_camera(cfg: SystemConfig, camera_override: Optional[int] = None) -> cv2.VideoCapture:
@@ -143,6 +143,7 @@ def main() -> None:
     ui_dirty = False
 
     last_ball_found = False
+    prev_ball_found = False
     last_fx = 0.0
     last_fy = 0.0
     last_vx = 0.0
@@ -344,20 +345,22 @@ def main() -> None:
         ui_dirty = True
 
     def stop_pwm() -> None:
-        nonlocal pwm_active, control_active
+        nonlocal pwm_active, control_active, prev_ball_found
         pwm_active = False
         control_active = False
+        prev_ball_found = False
         actuator.stop()
         pid.reset()
         mark_dirty()
         print("[STOP PWM] Servos stopped / disarmed.")
 
     def arm_or_pause() -> None:
-        nonlocal pwm_active, control_active
+        nonlocal pwm_active, control_active, prev_ball_found
         if not pwm_active:
             if actuator.enable():
                 pwm_active = True
                 control_active = True
+                prev_ball_found = False
                 pid.reset()
                 mark_dirty()
                 print("[INFO] PWM ARMED & closed-loop PID ACTIVE (press 'r' to pause in HOLD, 'd'/SPACE for PWM OFF).")
@@ -365,11 +368,13 @@ def main() -> None:
                 print("[WARN] Failed to enable actuator.")
         elif control_active:
             control_active = False
+            prev_ball_found = False
             pid.reset()
             mark_dirty()
             print("[INFO] Closed-loop PID PAUSED (HOLDING level trim with PWM ON).")
         else:
             control_active = True
+            prev_ball_found = False
             pid.reset()
             mark_dirty()
             print("[INFO] Closed-loop PID RESUMED.")
@@ -494,7 +499,7 @@ def main() -> None:
     def tick() -> None:
         nonlocal t_prev, maze_map, plan, plan_in_progress, pending_plan
         nonlocal last_ball_seen_t, seq_counter, latest_frame, latest_rect
-        nonlocal last_frame_seq, ui_dirty, last_ball_found, last_fx, last_fy, last_vx, last_vy
+        nonlocal last_frame_seq, ui_dirty, last_ball_found, prev_ball_found, last_fx, last_fy, last_vx, last_vy
         nonlocal last_roll_cmd, last_pitch_cmd, last_cap_ms, last_proc_ms, last_ack_rtt_ms, last_fps
         nonlocal last_failsafe, last_geofence_tripped
 
@@ -559,6 +564,7 @@ def main() -> None:
             _cache_maze_overlays(maze_map)
             print(f"[INFO] Maze segmented (mode={cfg.maze.wall_mode}, Otsu={maze_map.otsu_threshold:.1f}).")
 
+        t_ball_start = time.perf_counter()
         det, _ = vision.detect_ball(rect)
         t3 = time.perf_counter()
 
@@ -567,9 +573,8 @@ def main() -> None:
 
         if det.found:
             last_ball_seen_t = t3
-            fx, fy, vx, vy = lpf.update(det.x_mm, det.y_mm, dt_s)
-        else:
-            fx, fy, vx, vy = (lpf._pos[0], lpf._pos[1], 0.0, 0.0) if lpf._pos else (0.0, 0.0, 0.0, 0.0)
+        fx, fy, vx, vy = step_ball_filter(lpf, det.found, det.x_mm, det.y_mm, dt_s, prev_ball_found)
+        prev_ball_found = det.found
         t4 = time.perf_counter()
 
         if plan is None and det.found and not plan_in_progress:
@@ -592,11 +597,13 @@ def main() -> None:
             failsafe = 1
             pid.reset()
             lpf.reset()
+            prev_ball_found = False
             roll_cmd, pitch_cmd = pid.neutral_tilt()
         elif not in_safe_zone:
             failsafe = 1
             geofence_tripped = True
             pid.reset()
+            prev_ball_found = False
             roll_cmd, pitch_cmd = pid.neutral_tilt()
         elif det.found and active_wp is not None:
             active_wp = wp_mgr.update(fx, fy)
@@ -607,9 +614,8 @@ def main() -> None:
                 roll_cmd, pitch_cmd = out.roll_deg, out.pitch_deg
         t5 = time.perf_counter()
 
-        ack_rtt_ms = -1.0
+        seq: Optional[int] = None
         if pwm_active:
-            seq = None
             if cfg.actuator.use_seq_ack:
                 seq_counter += 1
                 seq = seq_counter
@@ -618,23 +624,46 @@ def main() -> None:
                 actuator.send_tilt(nr, np_, seq=seq)
             else:
                 actuator.send_tilt(roll_cmd, pitch_cmd, seq=seq)
-            ack = actuator.poll_ack()
-            if ack is not None:
-                ack_rtt_ms = ack.rtt_ms
         t6 = time.perf_counter()
 
+        ack_rtt_ms = -1.0
+        if pwm_active:
+            if isinstance(actuator, EnricoESP32Actuator) and seq is not None:
+                t_ack_end = t6 + 0.010
+                last_ack = None
+                while time.perf_counter() < t_ack_end:
+                    ack = actuator.poll_ack()
+                    if ack is not None:
+                        last_ack = ack
+                        if ack.seq == seq:
+                            ack_rtt_ms = ack.rtt_ms
+                            break
+                    time.sleep(0.0005)
+                if ack_rtt_ms < 0.0 and last_ack is not None:
+                    ack_rtt_ms = last_ack.rtt_ms
+            else:
+                ack = actuator.poll_ack()
+                if ack is not None:
+                    ack_rtt_ms = ack.rtt_ms
+
         proc_ms = (t6 - t1) * 1000.0
+        queue_ms = max(0.0, (t1 - captured.t_end) * 1000.0)
+        frame_to_cmd_ms = max(0.0, (t6 - captured.t_end) * 1000.0)
+        total_pc_ms = max(0.0, (t6 - captured.t_start) * 1000.0)
         logger.log(
             {
                 "t_s": round(captured.t_start - t_start, 4),
                 "dt_ms": round(dt_s * 1000.0, 3),
                 "t_capture_ms": round(cap_ms, 3),
+                "t_queue_ms": round(queue_ms, 3),
                 "t_rectify_ms": round((t2 - t1) * 1000.0, 3),
-                "t_ball_ms": round((t3 - t2) * 1000.0, 3),
+                "t_ball_ms": round((t3 - t_ball_start) * 1000.0, 3),
                 "t_filter_ms": round((t4 - t3) * 1000.0, 3),
                 "t_control_ms": round((t5 - t4) * 1000.0, 3),
                 "t_uart_write_ms": round((t6 - t5) * 1000.0, 3),
-                "t_total_pc_ms": round(cap_ms + proc_ms, 3),
+                "t_proc_ms": round(proc_ms, 3),
+                "t_frame_to_cmd_ms": round(frame_to_cmd_ms, 3),
+                "t_total_pc_ms": round(total_pc_ms, 3),
                 "uart_ack_rtt_ms": round(ack_rtt_ms, 3),
                 "ball_found": int(det.found),
                 "x_raw_mm": round(det.x_mm, 2),
