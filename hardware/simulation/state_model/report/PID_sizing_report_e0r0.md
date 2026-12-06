@@ -217,7 +217,7 @@ The ball does not fall freely down the slope. It rolls, and part of the energy i
 
 Ball of mass $m$, radius $R$, moment of inertia $J$, on a plane tilted by $\theta$. Along the plane act gravity, $mg\sin\theta$, and the contact friction force $F$. The ball does not slide; the friction makes it rotate.
 
-> **Course notes — MSMS (multibody mechanics course; the notes do not expand the acronym), lecture "MSMS 09 – Multibody Dynamics (Newton–Euler)".**
+> **Course notes — Modeling and Simulation of Mechatronic Systems (MSMS), lecture "MSMS 09 – Multibody Dynamics (Newton–Euler)".**
 > Newton's equation (translation): $F_{net, ext} = \dot{p} = M a_C$.
 > Euler's equation (rotation): $\tau_{net, ext} = \dot{L}^O + v_O \times p$. If $O$ = CoM or $O$ is static: $\tau_{net, ext} = \dot{L}^O$.
 
