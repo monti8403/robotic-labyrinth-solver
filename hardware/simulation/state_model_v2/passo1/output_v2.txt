@@ -1,0 +1,13 @@
+K = 7007 mm/s^2 per rad = 122.3 mm/s^2 per grado (pallina cava 14 mm di prima: 102.7)
+Errore di sin(theta) ~ theta a 6 gradi: 0.18%
+
+G =
+ 
+  From input "theta" to output "x":
+  7007
+  ----
+  s^2
+ 
+Continuous-time transfer function.
+Poli: [0 0] -> due integratori: con il piano in bolla la pallina resta dove e'
+Simulink = 1/2 K theta t^2: OK. A 2 gradi la pallina fa 100 mm in 0.90 s

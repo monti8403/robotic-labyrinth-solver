@@ -1,0 +1,19 @@
+1. Primo comando (gradino di roll a +6 gradi): ritardo comando -> pallina vista = 116 ms (rms 0.04 mm)
+   accelerazione 359 mm/s^2 = 3.5 gradi efficaci su 4 comandati (pallina cava: coerente)
+   ritardo dell'anello L = elaborazione + gradino = 121 ms (= 2.5 periodi T)
+
+2. Impianto discreto con ritardo: 5 stati (2 della pallina + 3 del ritardo), poli [1 1 0 0 0]
+
+3. Progetto con Lprog = 150 ms (sovraelongazione <= 10%, assestamento minimo):
+   PD  kp 0.0294  kd 0.0231 -> assestamento al 5% 1.15 s
+   PID kp 0.0294  ki 0.0028  kd 0.0231 (zero del PI a 0.10 rad/s)
+
+   Con L = 121 ms:              Smax   t5%    fuori bolla 0,5 gradi   regge fino a
+   02/12 corsa vera         INSTABILE    41 ms
+   e0r2 meno peggio         INSTABILE    98 ms
+   passo 2 (senza ritardo)    65%  1054.0 s   < 2 mm dopo 30.0 s      121 ms
+   scelto (passo 3)            8%   5.9 s   < 2 mm dopo 22.3 s      303 ms
+   Errore di 20 mm -> comando kp*20 = 0.59 gradi (gioco e attrito di primo distacco: 1-2,4 gradi)
+
+   kp massimo stabile (PD, kd migliore): [0.144 0.114 0.086 0.046] gradi/mm con L = [100 121 150 231] ms
+4. Simulink = modello discreto nei campioni (scarto max 0.24% del segnale) per tutti i casi (L = 121 ms, T = 48 ms)

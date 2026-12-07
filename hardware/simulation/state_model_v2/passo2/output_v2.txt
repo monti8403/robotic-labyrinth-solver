@@ -1,0 +1,17 @@
+Impianto: x'' = Kg*(theta + eps0),  Kg = 122.3 mm/s^2 per grado
+
+3. Guadagni provati, senza ritardo:
+   02/12 corsa vera   kp 0.18 ki 0.01 kd 0.12 | PD: wn 4.69 rad/s, zeta 1.56 | poli [-13 -1.63 -0.0578] | offset 0.5 gradi -> errore 2.8 mm
+   e0r2 meno peggio   kp 0.08 ki 0.00 kd 0.07 | PD: wn 3.13 rad/s, zeta 1.37 | poli [0 -7.2 -1.36] | offset 0.5 gradi -> errore 6.2 mm
+   e0r2 camera 50 ms  kp 0.08 ki 0.00 kd 0.10 | PD: wn 3.13 rad/s, zeta 1.95 | poli [0 -11.4 -0.861] | offset 0.5 gradi -> errore 6.2 mm
+   -> senza ritardo sono tutti stabili e smorzati: l'instabilita' del 02/12 viene dal ritardo (passo 3).
+
+4. PID per assegnamento dei poli (zeta 0.7, wn 3.0 rad/s, p 0.52 rad/s):
+   kp = 0.092 gradi/mm, ki = 0.039 gradi/(mm s), kd = 0.039 gradi/(mm/s)
+   prototipo: sovraelongazione 4.6%, assestamento 2% circa 1.9 s; offset tolto in circa 4/p = 7.6 s
+
+5. Simulink (ode4, passo 1 ms, 15 s):
+   Solo P (kp 0.08)                           picco  40.0 mm | errore finale -3.93 mm | inclinazione max 1.60 gradi
+   PD 0.08/0.07, piano fuori bolla 0.5 gradi  picco  26.2 mm | errore finale  6.25 mm | inclinazione max 1.06 gradi
+   PID dai poli, piano fuori bolla 0.5 gradi  picco  27.9 mm | errore finale  0.01 mm | inclinazione max 1.23 gradi
+   verifiche: Simulink = modello di stato; PD si ferma a eps0/kp; PID a errore zero

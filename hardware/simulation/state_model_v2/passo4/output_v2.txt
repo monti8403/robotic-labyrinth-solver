@@ -1,0 +1,40 @@
+1. Corsa del 02/12 (asse y, 1.9 s fino alla pallina persa): primo gradino 116 ms e 359 mm/s^2, inversioni [193 257 211] ms (media 220)
+
+2. Taratura: per ogni velocita' del servo, Lcam tale che il primo gradino venga 116 ms come nella corsa
+   servo     Lcam    accel.        inversioni [ms]      scarto rms y (1.9 s)
+   56 gr/s   61 ms  302 mm/s^2   [155 145 133 142]     20.8 mm
+   40 gr/s   44 ms  301 mm/s^2   [154 144 135 141]     18.8 mm
+   30 gr/s   26 ms  296 mm/s^2   [152 194 146]         11.0 mm
+   22 gr/s    2 ms  285 mm/s^2   [195 253]             14.1 mm
+   Riferimento per le prove: servo 56 gradi/s, Lcam 61 ms (ritardo dell'anello come al passo 3).
+   Alle inversioni il modello reagisce 76 ms prima della corsa vera: si prova anche con quel ritardo in piu'.
+
+3. Progetti (modello lineare del passo 3, progetto su 150 ms) e cosa danno con L = 121 ms senza gioco:
+   progetto    kp / ki / kd                sovraelong.  assest. 5%   fuori bolla 0,5 gradi < 2 mm dopo
+   S <= 10%   0.0294 / 0.0028 / 0.0231       8%        5.9 s       22.3 s
+   S <= 20%   0.0294 / 0.0073 / 0.0231      18%        6.4 s        8.4 s
+   S <= 30%   0.0294 / 0.0117 / 0.0231      28%        5.1 s        5.1 s
+   Controllo: pallina cava (KgLog) S <= 10%: 0.0350 / 0.0034 / 0.0275 = passo 3 originale; piena (Kg): 0.0294 / 0.0028 / 0.0231, rapporto 0.840 / 0.824 / 0.840
+   Zona morta del gioco: errore sotto cui il piano non si muove = (b/2)/kp = 34 mm; l'integrale aggiunge al massimo ki*25 = [0.07 0.183 0.293] gradi
+
+4. Gradino di 20 mm (servo 56 gradi/s, Lcam 61 ms). Sovraelongazione, entro +-2 mm dopo, ultimi 10 s: picco-picco, periodo, errore medio
+   gioco 2 gradi, come oggi
+     S <= 10%:   0.0 mm,     --,   0.0 mm,     --, -20.0 mm
+     S <= 20%:   0.0 mm,     --,   0.0 mm,     --, -20.0 mm
+     S <= 30%:   0.0 mm,     --,   0.0 mm,     --, -20.0 mm
+   gioco 2 gradi compensato nel software
+     S <= 10%:   1.7 mm,  1.1 s,   1.3 mm,  3.7 s,  +0.1 mm
+     S <= 20%:   3.6 mm,  5.6 s,   1.3 mm,  3.7 s,  +0.0 mm
+     S <= 30%:   5.5 mm,  3.7 s,   1.4 mm,  3.7 s,  +0.0 mm
+   senza gioco
+     S <= 10%:   1.7 mm,  1.0 s,   1.2 mm,  3.8 s,  +0.1 mm
+     S <= 20%:   3.5 mm,  5.5 s,   1.3 mm,  3.8 s,  +0.0 mm
+     S <= 30%:   5.4 mm,  3.7 s,   1.4 mm,  3.6 s,  +0.0 mm
+   compensato, camera + 76 ms (inversioni vere)
+     S <= 10%:   2.7 mm,  3.4 s,   1.4 mm,  3.0 s,  +0.2 mm
+     S <= 20%:   4.8 mm,  4.0 s,   1.4 mm,  2.9 s,  +0.1 mm
+     S <= 30%:   6.9 mm,  4.0 s,   1.5 mm,  3.0 s,  +0.1 mm
+   compensato + attrito del servo roll (IPOTESI)
+     S <= 10%:   0.0 mm,     --,   0.0 mm,     --, -20.0 mm
+     S <= 20%:   0.0 mm,     --,   0.0 mm,     --, -20.0 mm
+     S <= 30%:   0.0 mm,     --,   0.0 mm,     --, -20.0 mm
