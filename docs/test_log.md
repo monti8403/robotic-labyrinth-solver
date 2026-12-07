@@ -129,10 +129,22 @@ Camera-only bench session (`GENERAL WEBCAM`, index `1`, `CAP_DSHOW`, `1280×720`
   - Readback verified across `CAP_PROP_AUTO_EXPOSURE ∈ {0.0, 0.25, 0.75, 1, 3}` and `CAP_PROP_EXPOSURE ∈ {-2, -5, -6, -7, -8}` (both before and after warm-up): driver always reports `CAP_PROP_AUTO_EXPOSURE = -1.0` and `CAP_PROP_EXPOSURE = -4.0`, and frame brightness remains unchanged (`145.6–147.3`).
   - **Conclusion:** Software manual exposure via OpenCV `CAP_DSHOW` has no effect on `GENERAL WEBCAM`; motion-blur mitigation relies on strong physical lighting over the board and a high-contrast (non-black) ball.
 
+- **Static Homography Tilt-Shift Check (`COM7` + `Camera 1`, `wd=0`, `trim=(+2.0°, -0.9°)`):**
+  - Return-to-trim repeatability on unobstructed markers (`TR`, `BR`, `BL`): **`0.1–0.6 mm`**.
+  - Apparent rectified shift under static `H0`: `roll +6.0°` (`Δ=+4.0°`) = **`1.4 mm`** mean (`max 2.3 mm` on `TR`); `pitch -6.0°` (`Δ=-5.1°`) = **`+3.6 mm`** mean (`max 4.5 mm`); `pitch +6.0°` (`Δ=+6.9°`) = **`-11.2 mm`** mean (`max 13.9 mm` on `TR`, amplified by off-center camera parallax).
+- **Optical `0.1°` Slow-Ramp Stiction & Backlash Validation (`COM7` + `Camera 1`, `cv2.phaseCorrelate`, no ball/phone load, `5.5 V / 1.5 A` PSU):**
+  - **Uncompensated baseline:** both axes exhibit discrete stick-slip jumps (`~0.3–0.6°` per step) plus a large reversal deadband: **`~3.1°` on roll** (`+4.0° → +0.9°` flat, then `1.57 px` jump; max upward jump `2.43 px` at `+3.7°`) and **`~2.6–2.9°` on pitch** (`+1.0° → -1.9°` flat, max upward jump `1.34 px` at `+0.2°`), confirmed physically as linkage play between servo horns and plate.
+  - **With software `BacklashCompensator` (`backlash_roll_deg=2.0`, `backlash_pitch_deg=1.8`, `backlash_hysteresis_deg=0.15`):** zero over-compensation/chatter at reversal; reversal deadband reduced from **`~3.1° → 1.3°`** on roll (`-58%`) and **`~2.6–2.9° → 0.8°`** on pitch (`-70%`).
+- **M3 `--open-plate` Trials (New Solid Polystyrene Black Ball, $K_g \approx 122.3\text{ mm/s}^2/\text{deg}$, paper sheet `208×197 mm`, `COM7` + `Camera 1`):**
+  - *Baseline before dropout-hold / HSV fix (`logs/closedloop_enrico_20261207_170255.csv`, `N=6,256`, `0.035/0.0/0.0275`, `backlash=2.0/1.8, hyst=0.15`):* `ball_found = 22.7%` (motion-blur dropouts dropped braking command to trim), `t_proc_ms = 3.58 ms`, `t_frame_to_cmd_ms = 9.05 ms`; high chatter (`188` roll / `202` pitch jumps `>1.5°`).
+  - *Run #1 after hold-on-dropout + `ball_hsv` (`v_high=105`, `min_circularity=0.30`) ([`docs/bench_data/closedloop_enrico_20261207_171330.csv`](./bench_data/closedloop_enrico_20261207_171330.csv), `N=2,243`, `110.3 s`, `kp=0.035, ki=0.0, kd=0.0275`, `backlash=1.2/1.0, hyst=0.40`):* **`ball_found = 85.9%`**; **first stable ball hold on bench** (`±0.16 mm` noise) at `(125.1, 133.1) mm` vs target `(104.0, 98.5) mm` (`21–35 mm` steady-state offset due to `ki=0` inside residual deadband, steady command `+0.80° / -0.15°`).
+  - *Run #2 with integral & higher gain ([`docs/bench_data/closedloop_enrico_20261207_172313.csv`](./bench_data/closedloop_enrico_20261207_172313.csv), `N=837`, `41.5 s`, `kp=0.050, ki=0.006, kd=0.038, integral_limit=200.0`, `backlash=1.6/1.4, hyst=0.35`):* `ball_found = 87.8%`; sustained limit-cycle oscillation (`x=[25.7..165.7] mm`, `y=[42.1..177.1] mm`, `±6°` saturation).
+  - *Handover for Enrico (`exp/2026-12-06-pid-sizing`):* all curated CSVs archived in `docs/bench_data/` with exact MATLAB update instructions in [`docs/handoff_enrico_20261207.md`](./handoff_enrico_20261207.md).
+
 ---
 
 ## Procedure — Total Command-to-Vision Delay (Tilt-Step Test, `tools/test_step_latency.py`)
-*Added 2026-12-05 by Krystian Adrian Maron (`feat/validation-step-latency`). Results: **TBD (to be measured)**.*
+*Added 2026-12-05 by Krystian Adrian Maron (`feat/validation-step-latency`). **Measured 2026-12-07** on `COM7` + `Camera 1` (`36/40` valid detections, `0` invalid, `4` timeouts; overall **median `109.0 ms`**, **mean `118.3 ms`**, std `63.0 ms`, min `63.3 ms`, p95 `195.8 ms`, max `431.6 ms`).*
 
 **What it measures.** Per trial, `delay_ms` = PC arrival time of the first webcam frame in which a user-selected ROI on the platform edge changes beyond its measured noise, minus the time the `T` step command was written. It includes serial + ESP32 + PWM period + servo + mechanics + camera exposure/readout + USB/driver, and does **not** separate camera latency from servo latency. Single-trial resolution is limited by the frame period; the random 1–2 s hold before each step de-correlates the command from the camera phase, so the mean over many trials is the meaningful figure.
 
@@ -147,9 +159,9 @@ Camera-only bench session (`GENERAL WEBCAM`, index `1`, `CAP_DSHOW`, `1280×720`
 
 **Outputs (`logs/`):** `step_latency_<stamp>.csv` (one row per trial: `trial, axis, direction, delta_deg, t_cmd_s, ack_rtt_ms, t_frame_s, delay_ms, frames_after_cmd, frames_skipped, baseline_n, noise_mean, noise_std, threshold, peak_score, detected, valid, note`), `step_latency_<stamp>_summary.txt` (settings, seed, ROI, per-group N / misses / invalid / mean / std / p95 / max) and `step_latency_<stamp>_evidence.png` (ROI before | after | 4× difference for the first detected trial). A detection is accepted only when two consecutive frames are above threshold; `delay_ms` is the arrival time of the first of them, i.e. a threshold-crossing time that depends on ROI, step size and `k`. `valid=0` trials are excluded from the statistics; `note` lists every reason, separated by `;`: `pre_trigger` (something moved in the ROI during the hold), `few_baseline` / `no_baseline_frames` (fewer than 5 noise samples), `frame_drop` (a camera frame was lost between command and detection, which would bias the delay by one frame period), `send_stall` (the command loop paused for more than 2 command periods). `detected=0` with `note=timeout` = no motion seen within the timeout. `ack_rtt_ms` is polled inside the detection loop and is therefore an upper bound, not comparable with the synchronous `4.60 ms` ACK RTT of §1.1.3.
 
-| Group | N | Misses | Mean [ms] | Std [ms] | P95 [ms] | Max [ms] | CSV |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| roll / up | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
-| roll / down | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
-| pitch / up | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
-| pitch / down | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
+| Group | N | Misses | Median [ms] | Mean [ms] | Std [ms] | P95 [ms] | Max [ms] | CSV |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| roll / up (`+3°`) | 9 | 1 | 104.8 | 101.2 | 16.7 | 119.4 | 121.9 | `logs/step_latency_20261207_163813.csv` |
+| roll / down (`-3°`) | 8 | 2 | 133.0 | 137.1 | 28.4 | 180.1 | 189.9 | `logs/step_latency_20261207_163813.csv` |
+| pitch / up (`+3°`) | 9 | 1 | 82.2 | 130.3 | 115.1 | 311.7 | 431.6 | `logs/step_latency_20261207_163813.csv` |
+| pitch / down (`-3°`) | 10 | 0 | 99.9 | 107.9 | 43.8 | 176.8 | 213.5 | `logs/step_latency_20261207_163813.csv` |
