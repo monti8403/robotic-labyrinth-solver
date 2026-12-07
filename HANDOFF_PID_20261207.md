@@ -23,6 +23,51 @@ Why these values:
 
 **Bench test:** start from the centre (104, 98.5) and give steps of 30–50 mm on each axis. If the pitch makes the plate chatter back and forth near the target, the compensation is too high: lower it to 2.6–2.8.
 
+## MATLAB cross-check (`state_model_v2/passo5/`) — next config to try
+
+An independent MATLAB model (`passo5_banco0712.m`, F5, about 5 minutes) replays `control.py` line by line on both logs: the recomputed commands match the logged ones within 0.02° (1302/1302 rows of run #1, 618/619 of run #2). It reaches the same values as the Python search: kp = kd = 0.025, a small ki, hysteresis 0.2 and compensation close to the measured band.
+
+**Option A, recommended after the current test. It needs a 2-line change in `control.py`:**
+
+```json
+"kp": 0.025, "ki": 0.008, "kd": 0.025, "integral_limit": 200.0,
+"backlash_roll_deg": 3.2, "backlash_pitch_deg": 2.8, "backlash_hysteresis_deg": 0.2
+```
+
+In `SingleAxisPID.update`, replace the `proposed_int = ...` line with:
+
+```python
+e_int = error_mm if abs(error_mm) >= 5.0 else 0.0   # within ±5 mm the integral holds: no hunting inside the backlash
+proposed_int = max(-self.integral_limit, min(self.integral_limit, self.integral + e_int * dt_s))
+```
+
+The test is a 50 mm step from rest over 432 scenarios: delay 110–190 ms, backlash ±0.4°, level error up to 1.4°, slow servo, measurement shift with pitch.
+- Median final error 4.4 mm.
+- Within ±8 mm in 79% of the scenarios, 99% with servo and measurement as estimated on the bench.
+- Worst cases 25–28 mm, with a slow servo and backlash 0.4° larger than nominal.
+
+**Option B, no code change:** `kp 0.025, ki 0.004, kd 0.025, integral_limit 400, backlash 3.4/3.0, hysteresis 0.2`. Median 6.2 mm, slow hunting of about 11 mm peak-to-peak. It is essentially the Python config above.
+
+**Quick fixes on the bench for A:**
+- oscillation with a period of about 1.2 s that grows → kp 0.020;
+- ball stops 8–15 mm off centre → backlash +0.2 on both axes;
+- 3–5 mm jitter around the target → backlash −0.2.
+
+**Run #2 limit cycle, from the model:**
+- **Main cause:** the compensation (1.4/1.6) covered about half of the real backlash (2.6/3.0). Every reversal re-crosses the residual gap, which adds a delay that grows with amplitude.
+- **Contributing cause:** kp 0.05 and kd 0.038 are at the limit for a loop delay of about 150–190 ms.
+- **ki > 0 is needed:** with ki = 0 the ball stays about 40 mm off target.
+
+**Limits:**
+- The model does not reproduce the period of run #2 (1.5–1.7 s against 1.15–1.26 s).
+- The delay is calibrated indirectly.
+- Ball breakaway friction and false detections are not modelled.
+
+**Worth measuring:**
+1. True level with the control off: the logs suggest pitch level at about 0.0° (trim −0.9) and roll at about 1.8° (trim 2.0).
+2. Measurement shift with pitch: hold the ball still with a finger, tilt the plate ±3° and watch `x_raw`.
+3. Mask the dark corner at (4.5, 24.6) mm in `vision.py`: the false detections before arming run #2 come from there.
+
 ## What today's data say (checked from the raw CSVs)
 
 1. **PWM was switched off before the end of both runs** (`t_uart_write_ms = 0`, `uart_ack_rtt_ms = -1`). Run #1 is under control only from 7.06 to 70.67 s, run #2 from 6.59 to 36.91 s. The "stable hold at 21/35 mm with command (0.80, −0.15)" of run #1 is with PWM off: that command was never sent.
@@ -44,4 +89,6 @@ Why these values:
 - [`hardware/simulation/state_model_v2/passo5_py/`](hardware/simulation/state_model_v2/passo5_py/): vectorised Python model of one axis that replicates `control.py` (PID, conditional integration, peak/valley `BacklashCompensator`), with servo, stick-slip, backlash, delay, noise and dropouts. `sim.py` has a self-check; `RISULTATI_passo5_py.md` has the results.
 - [`hardware/simulation/bench_analysis_20261207/`](hardware/simulation/bench_analysis_20261207/): analysis of today's CSVs (`ANALISI_banco_0712.md`, scripts, reduced CSVs with a `pwm_active` column). The scripts read the raw CSVs from `docs/bench_data/` of `exp/2026-12-02-paper-maze-e2e`.
 
-Still open: a MATLAB cross-check of the config (in progress) and the CSV of the bench test with this config.
+- [`hardware/simulation/state_model_v2/passo5/`](hardware/simulation/state_model_v2/passo5/): MATLAB model of today's bench (replay of both runs, robustness over 432 scenarios, options A and B), results in `RISULTATI_passo5.md`. It reads the raw CSVs from `docs/bench_data/` of `exp/2026-12-02-paper-maze-e2e`, so it runs after that branch is merged.
+
+Still open: the CSV of the bench test with these configs.

@@ -1,0 +1,50 @@
+1. corsa #1: PWM armato da t = 7.1 a 70.7 s; comandi rigiocati = registrati entro 0,02 gradi in 1302 righe su 1302 a PWM armato (scarti a t =  )
+1. corsa #2: PWM armato da t = 6.6 a 36.8 s; comandi rigiocati = registrati entro 0,02 gradi in 618 righe su 619 a PWM armato (scarti a t = 6.6 )
+   (gli scarti sono le righe di stop/ripresa del PWM, dove main.py chiama pid.reset). Nella #1 la "tenuta stabile"
+   a (+21, +35) mm dopo 70,7 s e' a PWM spento; nella #2 i salti a +-6 prima di 6,6 s sono falsi rilevamenti
+   nell'angolo (4,5; 24,6) mm a servo disarmati.
+
+2. Accelerazione della pallina (parabola su 7 frame) = Kg*(comando ritardato - livello):
+   corsa #1 x/pitch: ritardo 185 ms (comando scritto -> frame), Kg 115, livello -0.02 gradi, R2 0.68 | rigioco piu' vicino: servo 30 gr/s, gioco residuo 0.4, PC->servo 100 ms (205 ms, Kg 109)
+   corsa #1 y/roll : ritardo 205 ms (comando scritto -> frame), Kg 107, livello +1.11 gradi, R2 0.63 | rigioco piu' vicino: servo 30 gr/s, gioco residuo 0.8, PC->servo 100 ms (205 ms, Kg 108)
+   corsa #2 x/pitch: ritardo 170 ms (comando scritto -> frame), Kg 131, livello +0.01 gradi, R2 0.81 | rigioco piu' vicino: servo 56 gr/s, gioco residuo 0.4, PC->servo  70 ms (170 ms, Kg 110)
+   corsa #2 y/roll : ritardo 180 ms (comando scritto -> frame), Kg 120, livello +1.79 gradi, R2 0.75 | rigioco piu' vicino: servo 56 gr/s, gioco residuo 0.4, PC->servo  70 ms (170 ms, Kg 106)
+   Lettura: Kg 122.3 confermato. Ritardo efficace comando -> frame 170-205 ms; nel rigioco serve PC->servo 70-100 ms
+   (passo 4: 12 ms). Ritardo puro dell'anello adottato L = 150 ms (camera 61 + PC 8 + PC->servo), provato da 110 a 190.
+
+3. Replica (rms e periodo dell'errore dopo i primi 3 s; posizione media negli ultimi 10 s):
+   corsa #1 VERA:                       rms  51.3 /  25.8 mm, periodo 1.5 s / 0.7 s, comando a +-6:   0%
+   corsa #1 modello L 150 kH 0.0 lato -1: rms  30.2 /  29.0 mm, periodo 2.8 s / --, a +-6:   0% | ultimi 10 s: +26.7 / +29.0 mm, picco-picco 42.2 /  0.0
+   corsa #1 modello L 150 kH 0.0 lato +1: rms  29.5 /  29.0 mm, periodo 2.7 s / --, a +-6:   0% | ultimi 10 s: +25.4 / +29.0 mm, picco-picco 41.8 /  0.0
+   corsa #1 modello L 150 kH 1.9 lato -1: rms  28.7 /  29.0 mm, periodo 1.9 s / --, a +-6:   0% | ultimi 10 s: +25.0 / +29.0 mm, picco-picco 37.7 /  0.0
+   corsa #1 modello L 150 kH 1.9 lato +1: rms  28.6 /  29.0 mm, periodo 1.9 s / --, a +-6:   0% | ultimi 10 s: +24.7 / +29.0 mm, picco-picco 37.1 /  0.0
+   corsa #1 modello L 190 kH 0.0 lato -1: rms  31.7 /  29.0 mm, periodo 2.3 s / --, a +-6:   0% | ultimi 10 s: +24.7 / +29.0 mm, picco-picco 51.2 /  0.0
+   corsa #1 modello L 190 kH 0.0 lato +1: rms  31.8 /  29.0 mm, periodo 2.3 s / --, a +-6:   0% | ultimi 10 s: +25.1 / +29.0 mm, picco-picco 51.6 /  0.0
+   corsa #1 modello L 190 kH 1.9 lato -1: rms  39.9 /  29.0 mm, periodo 1.6 s / --, a +-6:   2% | ultimi 10 s: +27.4 / +29.0 mm, picco-picco 81.1 /  0.0
+   corsa #1 modello L 190 kH 1.9 lato +1: rms  40.0 /  29.0 mm, periodo 1.6 s / --, a +-6:   2% | ultimi 10 s: +27.4 / +29.0 mm, picco-picco 81.6 /  0.0
+   corsa #2 VERA:                       rms  26.3 /  21.0 mm, periodo 1.2 s / 1.1 s, comando a +-6:   8%
+   corsa #2 modello L 150 kH 0.0 lato -1: rms   8.8 /  11.5 mm, periodo 1.8 s / 1.7 s, a +-6:   0% | ultimi 10 s:  +0.4 /  -0.4 mm, picco-picco 24.0 / 33.1
+   corsa #2 modello L 150 kH 0.0 lato +1: rms   9.0 /  11.4 mm, periodo 1.7 s / 1.7 s, a +-6:   0% | ultimi 10 s:  +0.5 /  -0.5 mm, picco-picco 24.6 / 32.7
+   corsa #2 modello L 150 kH 1.9 lato -1: rms  19.5 /  11.4 mm, periodo 1.3 s / 1.7 s, a +-6:   8% | ultimi 10 s:  +1.7 /  -0.2 mm, picco-picco 56.9 / 33.4
+   corsa #2 modello L 150 kH 1.9 lato +1: rms  19.5 /  11.6 mm, periodo 1.3 s / 1.7 s, a +-6:   8% | ultimi 10 s:  +2.2 /  -0.4 mm, picco-picco 57.0 / 36.2
+   corsa #2 modello L 190 kH 0.0 lato -1: rms  25.2 /  20.4 mm, periodo 1.5 s / 1.7 s, a +-6:  13% | ultimi 10 s:  +4.3 /  -0.5 mm, picco-picco 75.6 / 59.2
+   corsa #2 modello L 190 kH 0.0 lato +1: rms  25.2 /  20.5 mm, periodo 1.5 s / 1.7 s, a +-6:  13% | ultimi 10 s:  +4.0 /  -0.8 mm, picco-picco 75.4 / 59.4
+   corsa #2 modello L 190 kH 1.9 lato -1: rms  30.2 /  20.5 mm, periodo 1.6 s / 1.7 s, a +-6:  18% | ultimi 10 s:  +4.9 /  -1.2 mm, picco-picco 85.0 / 60.9
+   corsa #2 modello L 190 kH 1.9 lato +1: rms  30.2 /  20.3 mm, periodo 1.6 s / 1.7 s, a +-6:  18% | ultimi 10 s:  +5.4 /  -1.1 mm, picco-picco 84.8 / 60.8
+
+4. Corsa #2 dall'armamento, errore rms negli ultimi 20 s [x / y] e frame a +-6 gradi:
+   #2 com'era                   | L 150 lato -1:  8.1 / 11.2 mm, pp  33.1,  0% | L 150 lato +1:  8.1 / 11.5 mm, pp  35.1,  0% | L 190 lato -1: 26.2 / 20.2 mm, pp  75.6, 14% | L 190 lato +1: 26.5 / 20.6 mm, pp  76.0, 15%
+   #2 con ki = 0                | L 150 lato -1: 40.6 / 32.7 mm, pp   0.0,  0% | L 150 lato +1: 40.6 / 32.7 mm, pp   0.0,  0% | L 190 lato -1: 40.6 / 32.7 mm, pp   0.0,  0% | L 190 lato +1: 40.6 / 32.7 mm, pp   0.0,  0%
+   #2 senza gioco               | L 150 lato -1:  0.7 /  2.6 mm, pp   8.5,  0% | L 150 lato +1:  0.5 /  2.6 mm, pp   8.6,  0% | L 190 lato -1:  0.5 /  8.3 mm, pp  25.4,  0% | L 190 lato +1:  0.4 /  8.2 mm, pp  26.2,  0%
+   #2 gioco compensato esatto   | L 150 lato -1:  1.3 /  3.1 mm, pp   8.7,  0% | L 150 lato +1:  0.8 /  1.5 mm, pp   6.8,  0% | L 190 lato -1: 19.5 / 10.4 mm, pp  57.2, 14% | L 190 lato +1: 19.4 /  9.7 mm, pp  57.4, 11%
+   #2 con kp, kd di #1          | L 150 lato -1: 11.9 / 15.7 mm, pp  45.8,  0% | L 150 lato +1: 11.7 / 16.0 mm, pp  48.0,  0% | L 190 lato -1: 14.1 / 20.2 mm, pp  58.5,  0% | L 190 lato +1: 14.3 / 19.3 mm, pp  57.2,  0%
+   #2 con kp, kd della A        | L 150 lato -1: 16.1 / 22.4 mm, pp  69.4,  0% | L 150 lato +1: 18.7 / 20.2 mm, pp  62.6,  0% | L 190 lato -1: 15.5 / 21.0 mm, pp  61.7,  0% | L 190 lato +1: 15.8 / 20.6 mm, pp  61.9,  0%
+
+5. Robustezza (432 scenari per configurazione, criteri negli ultimi 20 s di 80 s: |e| <= 8 mm, picco-picco <= 5 mm, niente +-6):
+   configurazione        riusciti  |e| max: mediana / peggiore   picco-picco peggiore   tempo per +-8 mm: mediana / 90%
+   corsa #1                0.0%      40.0 /  94.0 mm             137.4 mm                 NaN /   NaN s
+   corsa #2                0.0%      45.9 /  94.0 mm             187.6 mm                79.9 /  80.0 s
+   A (consigliata)        52.8%       4.4 /  28.4 mm              43.9 mm                 8.5 /  74.0 s
+      peggiori: [L 150, gioco +0.4, livello +0.9/-0.2, kH 0.0, servo 30: 28.4 mm] [L 190, gioco +0.4, livello +0.4/-0.7, kH 0.0, servo 30: 27.7 mm] [L 190, gioco +0.4, livello +1.4/+0.3, kH 0.0, servo 30: 25.2 mm] 
+   B (senza modifica)     10.0%       6.2 /  38.5 mm              63.3 mm                23.2 /  78.4 s
+      peggiori: [L 190, gioco -0.4, livello +0.9/-0.2, kH 1.9, servo 30: 38.5 mm] [L 190, gioco -0.4, livello +0.4/-0.7, kH 1.9, servo 56: 30.9 mm] [L 190, gioco -0.4, livello +0.4/-0.7, kH 1.9, servo 30: 29.5 mm] 
