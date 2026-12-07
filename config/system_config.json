@@ -35,18 +35,18 @@
     ],
     "cached_homography": [
       [
-        0.7857708821827968,
-        -0.0917423463161711,
-        -181.6049650676195
+        0.8224124964412041,
+        -0.07022501307716644,
+        -183.3297284909185
       ],
       [
-        0.03015255227449784,
-        0.7186573436805567,
-        -82.83131905663743
+        0.008608979489343048,
+        0.7462085716239669,
+        -78.99571269985532
       ],
       [
-        -0.00011619063285149323,
-        -0.00013802554914977191,
+        -6.17550960263372e-05,
+        -0.00014503461496627793,
         1.0
       ]
     ]
@@ -64,7 +64,7 @@
   },
   "ball_hsv": {
     "h_low": 0,
-    "h_high": 180,
+    "h_high": 122,
     "s_low": 0,
     "s_high": 232,
     "v_low": 0,
@@ -95,7 +95,8 @@
     }
   },
   "filter": {
-    "lpf_cutoff_hz": 4.5
+    "lpf_cutoff_hz": 4.5,
+    "max_jump_mm": 25.0
   },
   "planner": {
     "edt_weight": 3.0,
@@ -107,19 +108,20 @@
     ]
   },
   "control": {
-    "kp": 0.035,
-    "ki": 0.0,
-    "kd": 0.0275,
+    "kp": 0.025,
+    "ki": 0.008,
+    "kd": 0.025,
     "tilt_max_deg": 6.0,
-    "integral_limit": 25.0,
+    "integral_limit": 200.0,
+    "integral_deadband_mm": 5.0,
     "invert_x": true,
     "invert_y": true,
     "swap_xy": false,
-    "roll_trim_deg": 2.0,
-    "pitch_trim_deg": -0.9,
-    "backlash_roll_deg": 1.2,
-    "backlash_pitch_deg": 1.0,
-    "backlash_hysteresis_deg": 0.4,
+    "roll_trim_deg": 1.85,
+    "pitch_trim_deg": 0.28,
+    "backlash_roll_deg": 3.2,
+    "backlash_pitch_deg": 2.8,
+    "backlash_hysteresis_deg": 0.2,
     "geofence_margin_mm": 18.0,
     "failsafe_timeout_ms": 500.0
   },
