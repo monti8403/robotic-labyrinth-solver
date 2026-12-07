@@ -24,7 +24,7 @@ if str(ROOT) not in sys.path:
 
 from src.actuator import closed_form_ik_deg
 from src.config import SystemConfig
-from src.control import DecoupledDualPID, WaypointManager
+from src.control import BacklashCompensator, DecoupledDualPID, WaypointManager
 from src.logger import CSV_COLUMNS, RunLogger
 from src.planner import plan_centerline_astar
 from src.ui_tk import ThreadedCamera, compute_letterbox, map_canvas_to_image_xy
@@ -404,6 +404,46 @@ def test_save_image_unicode() -> None:
     print("[PASS] save_image_unicode writes PNGs safely to non-ASCII Windows paths")
 
 
+def test_backlash_compensator() -> None:
+    # Zero backlash must be an exact pass-through
+    c0 = BacklashCompensator(0.0, 0.15)
+    assert c0.apply(1.23) == 1.23 and c0.apply(-0.45) == -0.45
+
+    # Peak/valley hysteresis ignores small jitter (<0.15) but tracks slow monotonic ramps
+    c = BacklashCompensator(backlash_deg=2.0, hysteresis_deg=0.15)
+    assert abs(c.apply(2.0) - 2.0) < 1e-9 and c.direction == 0
+    assert abs(c.apply(2.10) - 2.10) < 1e-9 and c.direction == 0  # below hysteresis
+    assert abs(c.apply(2.02) - 2.02) < 1e-9 and c.direction == 0  # small noise
+    # Slow monotonic ramp upward (0.05 deg steps) crosses +0.15 from anchor 2.0
+    assert abs(c.apply(2.15) - 3.15) < 1e-9 and c.direction == 1
+    assert abs(c.apply(2.50) - 3.50) < 1e-9 and c.direction == 1
+    # Small downward jitter at peak (2.50 -> 2.40, delta=-0.10 > -0.15) does NOT flip
+    assert abs(c.apply(2.40) - 3.40) < 1e-9 and c.direction == 1
+    # Retracing >= 0.15 below peak (2.50 -> 2.34) flips to -1 and jumps across gap
+    assert abs(c.apply(2.34) - 1.34) < 1e-9 and c.direction == -1
+    c.reset()
+    assert c.direction == 0
+
+    # Integration in DecoupledDualPID respects +-tilt_max_deg clamp
+    cfg = SystemConfig()
+    cfg.control.kp = 0.035
+    cfg.control.ki = 0.0
+    cfg.control.kd = 0.0
+    cfg.control.tilt_max_deg = 6.0
+    cfg.control.roll_trim_deg = 2.0
+    cfg.control.backlash_roll_deg = 2.0
+    cfg.control.backlash_pitch_deg = 1.8
+    cfg.control.backlash_hysteresis_deg = 0.15
+    pid = DecoupledDualPID(cfg.control)
+    o1 = pid.update((100.0, 100.0), (100.0, 100.0), (0.0, 0.0), 0.05)
+    assert abs(o1.roll_deg - 2.0) < 1e-9
+    o2 = pid.update((100.0, 80.0), (100.0, 100.0), (0.0, 0.0), 0.05)  # uy=-0.7 -> roll=+0.7+2.0=+2.7 -> +1.0=+3.7
+    assert abs(o2.roll_deg - 3.7) < 1e-9
+    o_sat = pid.update((100.0, -500.0), (100.0, 100.0), (0.0, 0.0), 0.05)
+    assert abs(o_sat.roll_deg) <= 6.0 + 1e-9
+    print("[PASS] BacklashCompensator peak/valley hysteresis & PID clamp verified")
+
+
 if __name__ == "__main__":
     test_closed_form_ik()
     test_synthetic_vision_and_planner()
@@ -415,4 +455,5 @@ if __name__ == "__main__":
     test_black_ball_with_black_otsu_walls()
     test_logger_csv_timing_columns()
     test_save_image_unicode()
+    test_backlash_compensator()
     print("\nALL UNIT TESTS PASSED.")

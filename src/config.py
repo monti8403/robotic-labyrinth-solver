@@ -121,6 +121,9 @@ class ControlConfig:
     swap_xy: bool = False
     roll_trim_deg: float = 0.0
     pitch_trim_deg: float = 0.0
+    backlash_roll_deg: float = 0.0
+    backlash_pitch_deg: float = 0.0
+    backlash_hysteresis_deg: float = 0.15
     geofence_margin_mm: float = 25.0
     failsafe_timeout_ms: float = 500.0
 

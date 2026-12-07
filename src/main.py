@@ -612,6 +612,9 @@ def main() -> None:
             elif active_wp is not None:
                 out = pid.update(active_wp, (fx, fy), (vx, vy), dt_s)
                 roll_cmd, pitch_cmd = out.roll_deg, out.pitch_deg
+        elif (not det.found) and control_active:
+            # Hold last braking/tilt command across brief (<failsafe_timeout_ms) blur dropouts
+            roll_cmd, pitch_cmd = last_roll_cmd, last_pitch_cmd
         t5 = time.perf_counter()
 
         seq: Optional[int] = None

@@ -73,15 +73,76 @@ def axes_to_tilt(
     return -sy, sx
 
 
+class BacklashCompensator:
+    """Single-axis feedforward backlash compensator with peak/valley direction hysteresis.
+
+    Adds +backlash_deg/2 when commanding in the positive direction and -backlash_deg/2
+    when commanding in the negative direction. Flips direction only after retracing by
+    at least hysteresis_deg from the last extreme (peak/valley), avoiding camera-noise
+    chatter while still tracking slow monotonic ramps.
+    """
+
+    def __init__(self, backlash_deg: float = 0.0, hysteresis_deg: float = 0.15) -> None:
+        self.backlash_deg = max(0.0, float(backlash_deg))
+        self.hysteresis_deg = max(0.0, float(hysteresis_deg))
+        self._direction: int = 0
+        self._anchor: Optional[float] = None
+
+    def reset(self) -> None:
+        self._direction = 0
+        self._anchor = None
+
+    @property
+    def direction(self) -> int:
+        return self._direction
+
+    def apply(self, cmd_deg: float) -> float:
+        if self.backlash_deg <= 1e-9:
+            return cmd_deg
+        if self._anchor is None:
+            self._anchor = cmd_deg
+            return cmd_deg
+
+        eps = 1e-12
+        if self._direction == 0:
+            delta = cmd_deg - self._anchor
+            if delta >= self.hysteresis_deg - eps:
+                self._direction = 1
+                self._anchor = cmd_deg
+            elif delta <= -self.hysteresis_deg + eps:
+                self._direction = -1
+                self._anchor = cmd_deg
+            else:
+                return cmd_deg
+        elif self._direction > 0:
+            if cmd_deg > self._anchor:
+                self._anchor = cmd_deg
+            elif cmd_deg <= self._anchor - self.hysteresis_deg + eps:
+                self._direction = -1
+                self._anchor = cmd_deg
+        else:
+            if cmd_deg < self._anchor:
+                self._anchor = cmd_deg
+            elif cmd_deg >= self._anchor + self.hysteresis_deg - eps:
+                self._direction = 1
+                self._anchor = cmd_deg
+
+        return cmd_deg + 0.5 * self.backlash_deg * self._direction
+
+
 class DecoupledDualPID:
     def __init__(self, cfg: ControlConfig) -> None:
         self.cfg = cfg
         self.pid_x = SingleAxisPID(cfg.kp, cfg.ki, cfg.kd, cfg.tilt_max_deg, cfg.integral_limit)
         self.pid_y = SingleAxisPID(cfg.kp, cfg.ki, cfg.kd, cfg.tilt_max_deg, cfg.integral_limit)
+        self.backlash_roll = BacklashCompensator(cfg.backlash_roll_deg, cfg.backlash_hysteresis_deg)
+        self.backlash_pitch = BacklashCompensator(cfg.backlash_pitch_deg, cfg.backlash_hysteresis_deg)
 
     def reset(self) -> None:
         self.pid_x.reset()
         self.pid_y.reset()
+        self.backlash_roll.reset()
+        self.backlash_pitch.reset()
 
     def neutral_tilt(self) -> Tuple[float, float]:
         """Return software-leveled neutral (roll_trim_deg, pitch_trim_deg)."""
@@ -100,9 +161,11 @@ class DecoupledDualPID:
         uy = self.pid_y.update(ey, vel_xy_mm_s[1], dt_s)
 
         roll_deg, pitch_deg = axes_to_tilt(ux, uy, self.cfg.invert_x, self.cfg.invert_y, self.cfg.swap_xy)
+        roll_deg = self.backlash_roll.apply(roll_deg + self.cfg.roll_trim_deg)
+        pitch_deg = self.backlash_pitch.apply(pitch_deg + self.cfg.pitch_trim_deg)
         lim = abs(self.cfg.tilt_max_deg)
-        roll_deg = max(-lim, min(lim, roll_deg + self.cfg.roll_trim_deg))
-        pitch_deg = max(-lim, min(lim, pitch_deg + self.cfg.pitch_trim_deg))
+        roll_deg = max(-lim, min(lim, roll_deg))
+        pitch_deg = max(-lim, min(lim, pitch_deg))
 
         return ControlOutput(
             roll_deg=roll_deg,
