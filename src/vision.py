@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from pathlib import Path
+from typing import Optional, Tuple, Union
 
 import cv2
 import numpy as np
@@ -347,3 +348,15 @@ class VisionPipeline:
         if best is None:
             return BallDetection(found=False), mask
         return best, mask
+
+
+def save_image_unicode(path: Union[str, Path], image: np.ndarray) -> bool:
+    """Write an OpenCV image to disk safely on Windows paths containing non-ASCII characters."""
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    ext = out.suffix or ".png"
+    ok, buf = cv2.imencode(ext, image)
+    if not ok:
+        return False
+    out.write_bytes(buf.tobytes())
+    return True

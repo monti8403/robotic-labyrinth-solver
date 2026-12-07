@@ -668,7 +668,10 @@ def _save_evidence(path: Path, ev: Dict[str, np.ndarray], roi: Roi) -> None:
     before = ev["ref"][y : y + h, x : x + w]
     after = ev["hit"][y : y + h, x : x + w]
     diff = cv2.convertScaleAbs(cv2.absdiff(after, before), alpha=4.0)
-    cv2.imwrite(str(path), np.hstack([before, after, diff]))
+    ok, buf = cv2.imencode(path.suffix or ".png", np.hstack([before, after, diff]))
+    if ok:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(buf.tobytes())
 
 
 def main() -> int:

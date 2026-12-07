@@ -39,7 +39,7 @@ from .ui_tk import (
     make_paned,
     present_window,
 )
-from .vision import FirstOrderLowPassFilter, MazeMap, VisionPipeline, step_ball_filter
+from .vision import FirstOrderLowPassFilter, MazeMap, VisionPipeline, save_image_unicode, step_ball_filter
 
 
 def open_camera(cfg: SystemConfig, camera_override: Optional[int] = None) -> cv2.VideoCapture:
@@ -205,8 +205,8 @@ def main() -> None:
             if res.success:
                 wps_rounded = [[round(wx, 2), round(wy, 2)] for wx, wy in res.waypoints_mm]
                 try:
-                    cv2.imwrite(str(logs_dir / "last_rectified_clean.png"), rect_snapshot)
-                    cv2.imwrite(str(logs_dir / "last_walls_bin.png"), m.walls_bin_px)
+                    save_image_unicode(logs_dir / "last_rectified_clean.png", rect_snapshot)
+                    save_image_unicode(logs_dir / "last_walls_bin.png", m.walls_bin_px)
                     (logs_dir / "last_maze_export.json").write_text(
                         json.dumps(
                             {

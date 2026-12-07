@@ -27,6 +27,7 @@ if str(ROOT) not in sys.path:
 
 from src.config import DEFAULT_CONFIG_PATH, SystemConfig
 from src.main import open_camera
+from src.vision import save_image_unicode
 from src.ui_tk import (
     FONT_UI,
     THEME,
@@ -89,9 +90,13 @@ def main() -> None:
         frozen = True
         banner = np.zeros((150, latest_frame.shape[1], 3), dtype=np.uint8)
         cv2.putText(banner, f"{latest_ms:09.1f} ms", (25, 105), cv2.FONT_HERSHEY_SIMPLEX, 2.4, (0, 255, 255), 5)
-        cv2.imwrite(str(out_path), np.vstack([banner, latest_frame]))
-        status_var.set(f"FROZEN at {latest_ms:.1f} ms | Saved -> {out_path.name} (Latency = TOP ms - Captured ms)")
-        print(f"[SAVED] Snapshot at {latest_ms:.1f} ms -> {out_path}")
+        saved = save_image_unicode(out_path, np.vstack([banner, latest_frame]))
+        if saved:
+            status_var.set(f"FROZEN at {latest_ms:.1f} ms | Saved -> {out_path.name} (Latency = TOP ms - Captured ms)")
+            print(f"[SAVED] Snapshot at {latest_ms:.1f} ms -> {out_path}")
+        else:
+            status_var.set(f"FROZEN at {latest_ms:.1f} ms | ERROR saving {out_path.name}")
+            print(f"[WARN] Failed to encode/save snapshot -> {out_path}")
 
     def resume() -> None:
         nonlocal frozen

@@ -28,7 +28,7 @@ from src.control import DecoupledDualPID, WaypointManager
 from src.logger import CSV_COLUMNS, RunLogger
 from src.planner import plan_centerline_astar
 from src.ui_tk import ThreadedCamera, compute_letterbox, map_canvas_to_image_xy
-from src.vision import FirstOrderLowPassFilter, VisionPipeline, step_ball_filter
+from src.vision import FirstOrderLowPassFilter, VisionPipeline, save_image_unicode, step_ball_filter
 from tools.level_platform import infer_axis_signs
 
 
@@ -393,6 +393,17 @@ def test_logger_csv_timing_columns() -> None:
     print("[PASS] RunLogger CSV timing columns & MATLAB backward compatibility verified")
 
 
+def test_save_image_unicode() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "Università" / "probe_éà.png"
+        img = np.full((32, 48, 3), (10, 120, 240), dtype=np.uint8)
+        assert save_image_unicode(out, img), "save_image_unicode returned False"
+        assert out.exists() and out.stat().st_size > 0, "PNG file was not written to Unicode path"
+        decoded = cv2.imdecode(np.frombuffer(out.read_bytes(), dtype=np.uint8), cv2.IMREAD_COLOR)
+        assert decoded is not None and decoded.shape == img.shape
+    print("[PASS] save_image_unicode writes PNGs safely to non-ASCII Windows paths")
+
+
 if __name__ == "__main__":
     test_closed_form_ik()
     test_synthetic_vision_and_planner()
@@ -403,4 +414,5 @@ if __name__ == "__main__":
     test_ball_reacquisition_no_velocity_spike()
     test_black_ball_with_black_otsu_walls()
     test_logger_csv_timing_columns()
+    test_save_image_unicode()
     print("\nALL UNIT TESTS PASSED.")
