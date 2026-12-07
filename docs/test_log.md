@@ -111,7 +111,23 @@ Evaluated replacing `GENERAL WEBCAM` with a Samsung Galaxy S23 connected over US
 - **Sustained frame cadence (`1280×720`, `N=150`):** `24.48 FPS` (`dt_mean = 40.86 ms`, `dt_std = 6.02 ms`, `dt_p95 = 48.89 ms`, `dt_max = 62.12 ms`; initial 90-frame burst `30.15 FPS`).
 - **Frame content issue:** `DroidCam Video` (`MSMF`) delivered an empty solid-green YUV buffer (`(0,0,0)` YUV) to OpenCV at both `1280×720` and `640×480` despite `ESTABLISHED` USB/ADB forwarding.
 - **Decision:** Retain **`GENERAL WEBCAM`** (`CAP_DSHOW`, `20.38 FPS`, negligible radial distortion, zero setup). The earlier USB hang between scripts was resolved by `ThreadedCamera.stop_and_release()` (`src/ui_tk.py`).
-- **2026-12-06 `CAP_DSHOW` codec/buffer check (`index=1`, `N=45`):** Already defaults to `'MJPG'` at `1280×720` (`20.39 FPS`, `dt=49.05 ms`, `p95=60.22 ms`); `CAP_PROP_BUFFERSIZE=1` is ignored (`-1`); hardware caps cadence at `~20.4–20.5 FPS` even at `640×360` (`20.52 FPS`); manual exposure `-5`/`-6` tightens `p95` to `49.63–50.39 ms`.
+- **2026-12-06 `CAP_DSHOW` codec/buffer check (`index=1`, `N=45`):** Already defaults to `'MJPG'` at `1280×720` (`20.39 FPS`, `dt=49.05 ms`, `p95=60.22 ms`); `CAP_PROP_BUFFERSIZE=1` is ignored (`-1`); hardware caps cadence at `~20.4–20.5 FPS` even at `640×360` (`20.52 FPS`); manual exposure `-5`/`-6` tightens `p95` to `49.63–50.39 ms` *(see Session 4 below: later readback verification showed `CAP_DSHOW` actually ignores exposure writes on this camera).*
+
+---
+
+## Session 4 — 2026-12-07 (Post-`ThreadedCamera` Camera Latency, Exposure Verification & PID Plan)
+Camera-only bench session (`GENERAL WEBCAM`, index `1`, `CAP_DSHOW`, `1280×720`, `MJPG`, no ESP32 connected):
+- **Steady-State PC Pipeline Timing (`ThreadedCamera` + `VisionPipeline`, `N=45` frames):**
+  - Frame cadence: **`20.52 FPS`** (`dt_ms`: mean `48.74 ms`, std `3.37 ms`, p95 `48.73 ms`, max `64.27 ms`).
+  - `t_queue_ms` (reader thread → main loop): mean **`0.78 ms`**, std `0.46 ms`, p95 `1.50 ms`, max `1.73 ms`.
+  - `t_proc_ms` (`rectify` + `detect_ball`): mean **`4.06 ms`**, std `1.13 ms`, p95 `4.94 ms`, max `10.76 ms`. *(Note: optional per-frame `detect_colored_markers` measured separately at `~7.2 ms` mean / `~9.1 ms` p95.)*
+  - `t_frame_to_cmd_ms` (RAM arrival → control output ready): mean **`4.84 ms`**, std `1.26 ms`, p95 `5.86 ms`, max `11.58 ms`.
+- **Optical + Display + USB Camera Latency (`tools/measure_cam_latency.py`, post-`ThreadedCamera`, `N=1` probe):**
+  - Stopwatch reading: TOP `3695.3 ms`, Captured `3631.9 ms` → **`63.4 ms`** total (includes laptop display scanout latency, implying **`~50–55 ms`** pure optical+USB+decode latency).
+  - *Cross-check with Enrico's `exp/2026-12-06-pid-sizing` Step 4 (`D11`):* directly matches Enrico's `L_cam = 61 ms` calibration (`w = 56 °/s`), confirming that the remaining `~45–55 ms` of the `121 ms` total loop delay resides in PWM wait + servo dynamics/backlash rather than camera driver buffering.
+- **DirectShow Exposure Override Check (`CAP_DSHOW`, `index=1`):**
+  - Readback verified across `CAP_PROP_AUTO_EXPOSURE ∈ {0.0, 0.25, 0.75, 1, 3}` and `CAP_PROP_EXPOSURE ∈ {-2, -5, -6, -7, -8}` (both before and after warm-up): driver always reports `CAP_PROP_AUTO_EXPOSURE = -1.0` and `CAP_PROP_EXPOSURE = -4.0`, and frame brightness remains unchanged (`145.6–147.3`).
+  - **Conclusion:** Software manual exposure via OpenCV `CAP_DSHOW` has no effect on `GENERAL WEBCAM`; motion-blur mitigation relies on strong physical lighting over the board and a high-contrast (non-black) ball.
 
 ---
 
