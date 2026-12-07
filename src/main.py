@@ -39,7 +39,14 @@ from .ui_tk import (
     make_paned,
     present_window,
 )
-from .vision import FirstOrderLowPassFilter, MazeMap, VisionPipeline, save_image_unicode, step_ball_filter
+from .vision import (
+    BallJumpGate,
+    FirstOrderLowPassFilter,
+    MazeMap,
+    VisionPipeline,
+    save_image_unicode,
+    step_ball_filter,
+)
 
 
 def open_camera(cfg: SystemConfig, camera_override: Optional[int] = None) -> cv2.VideoCapture:
@@ -98,6 +105,7 @@ def main() -> None:
     port = args.port or cfg.actuator.port
 
     vision = VisionPipeline(cfg)
+    jump_gate = BallJumpGate(max_jump_mm=cfg.filter.max_jump_mm)
     lpf = FirstOrderLowPassFilter(cutoff_hz=cfg.filter.lpf_cutoff_hz)
     pid = DecoupledDualPID(cfg.control)
     wp_mgr = WaypointManager(acceptance_radius_mm=cfg.planner.acceptance_radius_mm)
@@ -351,6 +359,7 @@ def main() -> None:
         prev_ball_found = False
         actuator.stop()
         pid.reset()
+        jump_gate.reset()
         mark_dirty()
         print("[STOP PWM] Servos stopped / disarmed.")
 
@@ -362,6 +371,7 @@ def main() -> None:
                 control_active = True
                 prev_ball_found = False
                 pid.reset()
+                jump_gate.reset()
                 mark_dirty()
                 print("[INFO] PWM ARMED & closed-loop PID ACTIVE (press 'r' to pause in HOLD, 'd'/SPACE for PWM OFF).")
             else:
@@ -370,12 +380,14 @@ def main() -> None:
             control_active = False
             prev_ball_found = False
             pid.reset()
+            jump_gate.reset()
             mark_dirty()
             print("[INFO] Closed-loop PID PAUSED (HOLDING level trim with PWM ON).")
         else:
             control_active = True
             prev_ball_found = False
             pid.reset()
+            jump_gate.reset()
             mark_dirty()
             print("[INFO] Closed-loop PID RESUMED.")
 
@@ -565,7 +577,8 @@ def main() -> None:
             print(f"[INFO] Maze segmented (mode={cfg.maze.wall_mode}, Otsu={maze_map.otsu_threshold:.1f}).")
 
         t_ball_start = time.perf_counter()
-        det, _ = vision.detect_ball(rect)
+        raw_det, _ = vision.detect_ball(rect)
+        det = jump_gate.filter(raw_det)
         t3 = time.perf_counter()
 
         dt_s = max(1e-4, captured.t_end - t_prev)
@@ -595,14 +608,16 @@ def main() -> None:
 
         if lost_ms > cfg.control.failsafe_timeout_ms:
             failsafe = 1
-            pid.reset()
+            pid.reset(reset_backlash=False)
             lpf.reset()
+            jump_gate.reset()
             prev_ball_found = False
             roll_cmd, pitch_cmd = pid.neutral_tilt()
         elif not in_safe_zone:
             failsafe = 1
             geofence_tripped = True
-            pid.reset()
+            pid.reset(reset_backlash=False)
+            jump_gate.reset()
             prev_ball_found = False
             roll_cmd, pitch_cmd = pid.neutral_tilt()
         elif det.found and active_wp is not None:

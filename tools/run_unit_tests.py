@@ -28,7 +28,14 @@ from src.control import BacklashCompensator, DecoupledDualPID, WaypointManager
 from src.logger import CSV_COLUMNS, RunLogger
 from src.planner import plan_centerline_astar
 from src.ui_tk import ThreadedCamera, compute_letterbox, map_canvas_to_image_xy
-from src.vision import FirstOrderLowPassFilter, VisionPipeline, save_image_unicode, step_ball_filter
+from src.vision import (
+    BallDetection,
+    BallJumpGate,
+    FirstOrderLowPassFilter,
+    VisionPipeline,
+    save_image_unicode,
+    step_ball_filter,
+)
 from tools.level_platform import infer_axis_signs
 
 
@@ -444,6 +451,72 @@ def test_backlash_compensator() -> None:
     print("[PASS] BacklashCompensator peak/valley hysteresis & PID clamp verified")
 
 
+def test_integral_deadband_and_backlash_failsafe_preserve() -> None:
+    cfg = SystemConfig()
+    cfg.control.kp = 0.025
+    cfg.control.ki = 0.008
+    cfg.control.kd = 0.025
+    cfg.control.tilt_max_deg = 6.0
+    cfg.control.integral_limit = 200.0
+    cfg.control.integral_deadband_mm = 5.0
+    cfg.control.roll_trim_deg = 0.0
+    cfg.control.pitch_trim_deg = 0.0
+    cfg.control.backlash_roll_deg = 3.2
+    cfg.control.backlash_pitch_deg = 2.8
+    cfg.control.backlash_hysteresis_deg = 0.2
+
+    pid = DecoupledDualPID(cfg.control)
+    # Outside deadband (ex = 20 mm): integral accumulates
+    pid.update((120.0, 100.0), (100.0, 100.0), (0.0, 0.0), 0.1)
+    assert abs(pid.pid_x.integral - 2.0) < 1e-9
+    # Inside deadband (|ex| = 4.9 mm < 5.0 mm): integral holds constant
+    pid.update((104.9, 100.0), (100.0, 100.0), (0.0, 0.0), 0.1)
+    assert abs(pid.pid_x.integral - 2.0) < 1e-9
+    # Exactly at deadband boundary (|ex| = 5.0 mm): integral resumes
+    pid.update((105.0, 100.0), (100.0, 100.0), (0.0, 0.0), 0.1)
+    assert abs(pid.pid_x.integral - 2.5) < 1e-9
+
+    # Drive backlash direction non-zero, then verify reset(reset_backlash=False) keeps direction
+    pid.update((100.0, 100.0), (100.0, 100.0), (0.0, 0.0), 0.05)
+    pid.update((130.0, 70.0), (100.0, 100.0), (0.0, 0.0), 0.05)
+    roll_dir = pid.backlash_roll.direction
+    pitch_dir = pid.backlash_pitch.direction
+    assert roll_dir != 0 and pitch_dir != 0
+
+    pid.reset(reset_backlash=False)
+    assert pid.pid_x.integral == 0.0 and pid.pid_y.integral == 0.0
+    assert pid.backlash_roll.direction == roll_dir and pid.backlash_pitch.direction == pitch_dir
+
+    pid.reset(reset_backlash=True)
+    assert pid.backlash_roll.direction == 0 and pid.backlash_pitch.direction == 0
+    print("[PASS] Integral deadband & failsafe backlash-direction preservation verified")
+
+
+def test_ball_jump_gate() -> None:
+    gate = BallJumpGate(max_jump_mm=25.0, confirm_frames=2)
+    d0 = gate.filter(BallDetection(found=True, x_mm=100.0, y_mm=100.0))
+    assert d0.found and d0.x_mm == 100.0
+
+    # Normal motion (10 mm in 1 frame) passes with zero lag
+    d1 = gate.filter(BallDetection(found=True, x_mm=110.0, y_mm=100.0))
+    assert d1.found and d1.x_mm == 110.0
+
+    # Isolated single-frame false detection (100 mm jump to dark corner) is rejected
+    d_spike = gate.filter(BallDetection(found=True, x_mm=10.0, y_mm=20.0))
+    assert not d_spike.found
+
+    # True ball returns on next frame and is immediately accepted
+    d_back = gate.filter(BallDetection(found=True, x_mm=115.0, y_mm=100.0))
+    assert d_back.found and d_back.x_mm == 115.0
+
+    # Genuine repositioning (2 consistent frames at new location) is accepted on 2nd frame
+    d_re1 = gate.filter(BallDetection(found=True, x_mm=40.0, y_mm=40.0))
+    assert not d_re1.found
+    d_re2 = gate.filter(BallDetection(found=True, x_mm=42.0, y_mm=41.0))
+    assert d_re2.found and d_re2.x_mm == 42.0
+    print("[PASS] BallJumpGate single-frame outlier rejection & fast re-acquisition verified")
+
+
 if __name__ == "__main__":
     test_closed_form_ik()
     test_synthetic_vision_and_planner()
@@ -456,4 +529,6 @@ if __name__ == "__main__":
     test_logger_csv_timing_columns()
     test_save_image_unicode()
     test_backlash_compensator()
+    test_integral_deadband_and_backlash_failsafe_preserve()
+    test_ball_jump_gate()
     print("\nALL UNIT TESTS PASSED.")

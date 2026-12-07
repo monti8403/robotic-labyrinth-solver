@@ -99,6 +99,7 @@ class MazeConfig:
 @dataclass
 class FilterConfig:
     lpf_cutoff_hz: float = 4.5
+    max_jump_mm: float = 25.0
 
 
 @dataclass
@@ -116,6 +117,7 @@ class ControlConfig:
     kd: float = 0.12
     tilt_max_deg: float = 6.0
     integral_limit: float = 25.0
+    integral_deadband_mm: float = 0.0
     invert_x: bool = False
     invert_y: bool = False
     swap_xy: bool = False

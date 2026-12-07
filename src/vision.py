@@ -106,6 +106,78 @@ class BallDetection:
     circularity: float = 0.0
 
 
+class BallJumpGate:
+    """Reject isolated single-frame false-detection position jumps without adding lag.
+
+    Allows legitimate motion scaled by missed frames and confirms intentional
+    repositioning (e.g., hand placement) after ``confirm_frames`` consistent frames.
+    """
+
+    def __init__(self, max_jump_mm: float = 25.0, confirm_frames: int = 2) -> None:
+        self.max_jump_mm = max(0.0, float(max_jump_mm))
+        self.confirm_frames = max(1, int(confirm_frames))
+        self._last_valid: Optional[Tuple[float, float]] = None
+        self._missed_frames: int = 0
+        self._pending: Optional[Tuple[float, float]] = None
+        self._pending_count: int = 0
+
+    def reset(self) -> None:
+        self._last_valid = None
+        self._missed_frames = 0
+        self._pending = None
+        self._pending_count = 0
+
+    def filter(self, det: BallDetection) -> BallDetection:
+        if self.max_jump_mm <= 0.0:
+            if det.found:
+                self._last_valid = (det.x_mm, det.y_mm)
+                self._missed_frames = 0
+            return det
+
+        if not det.found:
+            self._missed_frames += 1
+            self._pending = None
+            self._pending_count = 0
+            return det
+
+        if self._last_valid is None:
+            self._last_valid = (det.x_mm, det.y_mm)
+            self._missed_frames = 0
+            self._pending = None
+            self._pending_count = 0
+            return det
+
+        allowed_mm = self.max_jump_mm * (1 + self._missed_frames)
+        dist_mm = math.hypot(det.x_mm - self._last_valid[0], det.y_mm - self._last_valid[1])
+        if dist_mm <= allowed_mm:
+            self._last_valid = (det.x_mm, det.y_mm)
+            self._missed_frames = 0
+            self._pending = None
+            self._pending_count = 0
+            return det
+
+        # Potential outlier jump: confirm if consecutive detections agree on the new location
+        if (
+            self._pending is not None
+            and math.hypot(det.x_mm - self._pending[0], det.y_mm - self._pending[1]) <= self.max_jump_mm
+        ):
+            self._pending_count += 1
+            self._pending = (det.x_mm, det.y_mm)
+        else:
+            self._pending = (det.x_mm, det.y_mm)
+            self._pending_count = 1
+
+        if self._pending_count >= self.confirm_frames:
+            self._last_valid = (det.x_mm, det.y_mm)
+            self._missed_frames = 0
+            self._pending = None
+            self._pending_count = 0
+            return det
+
+        self._missed_frames += 1
+        return BallDetection(found=False)
+
+
 @dataclass
 class MazeMap:
     walls_bin_px: np.ndarray        # 500x500 uint8 (255 = wall, 0 = free)

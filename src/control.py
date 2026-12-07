@@ -28,12 +28,21 @@ class ControlOutput:
 
 
 class SingleAxisPID:
-    def __init__(self, kp: float, ki: float, kd: float, limit: float, integral_limit: float) -> None:
+    def __init__(
+        self,
+        kp: float,
+        ki: float,
+        kd: float,
+        limit: float,
+        integral_limit: float,
+        integral_deadband_mm: float = 0.0,
+    ) -> None:
         self.kp = kp
         self.ki = ki
         self.kd = kd
         self.limit = abs(limit)
         self.integral_limit = abs(integral_limit)
+        self.integral_deadband_mm = max(0.0, float(integral_deadband_mm))
         self.integral = 0.0
 
     def reset(self) -> None:
@@ -42,7 +51,9 @@ class SingleAxisPID:
     def update(self, error_mm: float, vel_mm_s: float, dt_s: float) -> float:
         p_term = self.kp * error_mm
         d_term = -self.kd * vel_mm_s
-        proposed_int = max(-self.integral_limit, min(self.integral_limit, self.integral + error_mm * dt_s))
+        # Hold integral inside deadband to avoid slow limit-cycle hunting inside backlash
+        e_int = error_mm if abs(error_mm) >= self.integral_deadband_mm else 0.0
+        proposed_int = max(-self.integral_limit, min(self.integral_limit, self.integral + e_int * dt_s))
         u_unsat = p_term + self.ki * proposed_int + d_term
 
         # Conditional integration anti-windup
@@ -133,16 +144,21 @@ class BacklashCompensator:
 class DecoupledDualPID:
     def __init__(self, cfg: ControlConfig) -> None:
         self.cfg = cfg
-        self.pid_x = SingleAxisPID(cfg.kp, cfg.ki, cfg.kd, cfg.tilt_max_deg, cfg.integral_limit)
-        self.pid_y = SingleAxisPID(cfg.kp, cfg.ki, cfg.kd, cfg.tilt_max_deg, cfg.integral_limit)
+        self.pid_x = SingleAxisPID(
+            cfg.kp, cfg.ki, cfg.kd, cfg.tilt_max_deg, cfg.integral_limit, cfg.integral_deadband_mm
+        )
+        self.pid_y = SingleAxisPID(
+            cfg.kp, cfg.ki, cfg.kd, cfg.tilt_max_deg, cfg.integral_limit, cfg.integral_deadband_mm
+        )
         self.backlash_roll = BacklashCompensator(cfg.backlash_roll_deg, cfg.backlash_hysteresis_deg)
         self.backlash_pitch = BacklashCompensator(cfg.backlash_pitch_deg, cfg.backlash_hysteresis_deg)
 
-    def reset(self) -> None:
+    def reset(self, reset_backlash: bool = True) -> None:
         self.pid_x.reset()
         self.pid_y.reset()
-        self.backlash_roll.reset()
-        self.backlash_pitch.reset()
+        if reset_backlash:
+            self.backlash_roll.reset()
+            self.backlash_pitch.reset()
 
     def neutral_tilt(self) -> Tuple[float, float]:
         """Return software-leveled neutral (roll_trim_deg, pitch_trim_deg)."""
