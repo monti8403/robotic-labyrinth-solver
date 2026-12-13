@@ -27,6 +27,7 @@ class ControlOutput:
     ey_mm: float
     u_along_deg: float = 0.0
     u_cross_deg: float = 0.0
+    stall_boost: bool = False
 
 
 class SingleAxisPID:
@@ -354,6 +355,14 @@ class DecoupledDualPID:
         )
         return ux, uy
 
+    def interrupt_standstill(self) -> None:
+        """A missing measurement interrupts the boost timer without discarding the integral."""
+        self._path_still_s = 0.0
+
+    @property
+    def stall_boost(self) -> bool:
+        return self._path_still_s >= 1.0
+
     def _update_cascade_path_frame(
         self,
         ex: float,
@@ -393,12 +402,12 @@ class DecoupledDualPID:
         db = max(0.0, float(self.cfg.integral_deadband_mm))
 
         # 1) Always-on standstill detector & 1-step integral release on breakaway
-        if math.hypot(vx, vy) < 5.0:
-            self._path_still_s += max(0.0, dt_s)
-            if self._path_still_s >= 1.0:
+        if 0.0 < dt_s <= 0.25 and math.hypot(vx, vy) < 5.0:
+            self._path_still_s += dt_s
+            if self.stall_boost:
                 self._stall_pos = pos_xy_mm
         else:
-            self._path_still_s = 0.0
+            self.interrupt_standstill()
         if self._stall_pos is not None and v_along > 20.0:
             dx, dy = pos_xy_mm[0] - self._stall_pos[0], pos_xy_mm[1] - self._stall_pos[1]
             if dx * tx + dy * ty >= 4.0:
@@ -422,6 +431,9 @@ class DecoupledDualPID:
         self._prev_ev_along = ev_along
 
         ev_int = ev_along if (abs(e_along) >= db or v_along < v_min) else 0.0
+        # Accelerate only new integral increments, never the effort already stored.
+        if self.stall_boost:
+            ev_int *= 3.0
         proposed = max(-int_lim, min(int_lim, self._vel_int_along + ev_int * dt_s))
         u_unsat = eff_rolling_ff + k_vel * ev_along + k_ivel * proposed
         if self._coast_s > 0.0:
@@ -525,6 +537,7 @@ class DecoupledDualPID:
             ey_mm=ey,
             u_along_deg=u_along,
             u_cross_deg=u_cross,
+            stall_boost=use_pf and self.stall_boost,
         )
 
 

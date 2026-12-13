@@ -73,6 +73,7 @@ CSV_COLUMNS = [
     "rolling_ff_deg",
     "u_along",
     "u_cross",
+    "stall_boost",
 ]
 
 

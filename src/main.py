@@ -988,6 +988,8 @@ def main() -> None:
 
         if det.found:
             last_ball_seen_t = t3
+        else:
+            pid.interrupt_standstill()
         fx, fy, vx, vy = step_ball_filter(lpf, det.found, det.x_mm, det.y_mm, dt_s, prev_ball_found)
         prev_ball_found = det.found
         t4 = time.perf_counter()
@@ -1063,6 +1065,7 @@ def main() -> None:
         geofence_tripped = False
         roll_cmd, pitch_cmd = pid.neutral_tilt()
         u_along_deg, u_cross_deg = 0.0, 0.0
+        stall_boost = False
         active_wp = carrot.active_target if use_carrot_now else wp_mgr.active_waypoint
         lost_ms = (t4 - last_ball_seen_t) * 1000.0
         active_margin = geofence_mm if gf_var.get() else 0.0
@@ -1114,6 +1117,7 @@ def main() -> None:
                 )
                 roll_cmd, pitch_cmd = out.roll_deg, out.pitch_deg
                 u_along_deg, u_cross_deg = out.u_along_deg, out.u_cross_deg
+                stall_boost = out.stall_boost
         elif (not det.found) and control_active:
             # Hold last braking/tilt command across brief (<failsafe_timeout_ms) blur dropouts
             roll_cmd, pitch_cmd = last_roll_cmd, last_pitch_cmd
@@ -1213,6 +1217,7 @@ def main() -> None:
                 "rolling_ff_deg": round(cfg.control.rolling_ff_deg, 3) if cfg.control.path_frame_control else 0.0,
                 "u_along": round(u_along_deg, 3),
                 "u_cross": round(u_cross_deg, 3),
+                "stall_boost": int(stall_boost and pwm_active and control_active),
             }
         )
 

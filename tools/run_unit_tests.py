@@ -981,6 +981,41 @@ def test_path_frame_control() -> None:
     print("[PASS] Path-frame control (tangent, straight cross-deadband, v_min floor, goal brake, 1-step reset) verified")
 
 
+def test_stall_boost() -> None:
+    cfg = SystemConfig().control
+    cfg.controller_mode = "cascade_vel"
+    cfg.path_frame_control = True
+    cfg.kp, cfg.ki, cfg.kd = 0.015, 0.006, 0.012
+    cfg.integral_limit = 480.0
+    cfg.cascade_v_max_mm_s = 42.0
+    cfg.rolling_ff_deg = 0.4
+    pid = DecoupledDualPID(cfg)
+
+    def step(vx=0.0, vy=0.0, remaining=100.0, dt=0.05):
+        return pid.update((132, 50), (100, 50), (vx, vy), dt, (1, 0), remaining, True)
+
+    for _ in range(19):
+        assert not step().stall_boost
+    assert math.isclose(pid._vel_int_along, 38.0)
+    assert step().stall_boost
+    assert math.isclose(pid._vel_int_along, 44.0), "Expected 3x increment after 1 s"
+    assert not step(vy=5.0).stall_boost
+    assert math.isclose(pid._vel_int_along, 46.0), "Lateral motion must cancel the boost"
+    step(vx=10.0)
+    assert math.isclose(pid._vel_int_along, 47.5)
+    pid.reset()
+    trajectory = [step() for _ in range(150)]
+    assert trajectory[70].u_along_deg < 3.0 <= trajectory[71].u_along_deg
+    assert pid._vel_int_along == 480.0 and math.isclose(trajectory[-1].u_along_deg, 3.76)
+    pid.interrupt_standstill()
+    assert not step().stall_boost and pid._vel_int_along == 480.0
+    assert step(vx=125, remaining=20).u_along_deg < 0
+    assert pid._vel_int_along == 0.0
+    assert not step(dt=1.1).stall_boost
+    assert "stall_boost" in CSV_COLUMNS
+    print("[PASS] Stall boost timing, movement cancellation, integral clamp and goal brake")
+
+
 def test_path_rebound() -> None:
     cfg = SystemConfig().control
     cfg.controller_mode = "cascade_vel"
@@ -1058,6 +1093,7 @@ if __name__ == "__main__":
     test_smooth_ramp_pid_and_cascade_velocity()
     test_logger_self_describing_metadata()
     test_path_frame_control()
+    test_stall_boost()
     test_path_rebound()
     test_goal_recovery()
     print("\nALL UNIT TESTS PASSED.")

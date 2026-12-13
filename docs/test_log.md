@@ -302,3 +302,12 @@ Merged `origin/docs/2026-12-13-vision-maze-review` (`c40e33a`, `docs/review_foll
 | (66.88, 51.04) | 144.3129 | Reached after 27.97 s. Hold released at 194.778 s with LOS still clear, after drifting beyond 35 mm. Reacquired at 195.913 s. |
 
 Enrico confirmed both completed legs ran without touching the ball or board. These are two distinct arrivals. Repeat entries after recovery count once per leg. Check the wall mask with the ball clear of the walls before arming. Investigate integral buildup during prolonged goal hold. There was no matched baseline comparison. In the previous 182041 log at 449.2999 s, both logged velocities were zero at the command drop, so the jitter explanation remains unconfirmed.
+
+### Stall boost on COM3
+
+13 December 2026, Enrico Ganora. [Run 194149 through 120.054 s](bench_data/closedloop_enrico_20261213_194149_first_goal.csv), camera 1, ESP32 e0r2 and the same COM3 calibration. During Path-Frame travel only, speed below 5 mm/s for 1 s selects a 3× increment of the along-path integral. Existing effort, cross steering, integral limit (480), tilt limits and the 45 mm goal brake zone are unchanged. `stall_boost=1` indicates selection during active PWM control, including when the integral has already reached its cap. Missing tracking, motion or a frame gap above 250 ms interrupts the timer.
+
+- At 20 Hz with a stationary ball, straight path and 32 mm target error, the simulated longitudinal command reached 3° in 3.60 s versus 8.85 s at baseline. This measures controller output only.
+- First active write at 19.7026 s. The target changed to (152.24, 110.44) mm at 22.1036 s. First goal flag at 94.6139 s, 72.51 s after selection. Enrico confirmed autonomous completion. There were two replans, zero missing detections, zero failsafe flags and zero ±6° commands from arm to arrival. Boost was selected on 477 of 1,531 frames.
+- First 4 mm of net movement took 12.13 s from arming. Boost was selected for 3.33 s. Fourteen samples reached 5 mm/s while still within 1 mm of the initial position. At 54% progress the ball remained within 1 mm of (175.44, 146.32) mm from 68.0701 to 91.6855 s, with the longitudinal command plateauing near 3.7°. The run does not establish a speedup over a matched baseline.
+- Goal hold released at 113.158 s and recovered at 114.0857 s. No boost was selected during goal hold. Count this as one distinct completed route.
