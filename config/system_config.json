@@ -35,18 +35,18 @@
     ],
     "cached_homography": [
       [
-        0.8369852227375998,
-        0.030553399914604623,
-        -309.17275094570545
+        0.828419286723516,
+        0.06040758644983756,
+        -444.47766275264087
       ],
       [
-        -0.03114317818767743,
-        0.8352943650555368,
-        -20.308707075852695
+        -0.06904256899048221,
+        0.7802740185635172,
+        15.493239960989722
       ],
       [
-        -7.751048329385961e-05,
-        0.00013303508531397265,
+        -5.82584779778501e-05,
+        5.528043996856683e-05,
         1.0
       ]
     ],
@@ -106,14 +106,14 @@
     "use_carrot": true,
     "lookahead_mm": 32.0,
     "goal_xy_mm": [
-      28.0,
-      26.0
+      90.0,
+      102.0
     ]
   },
   "control": {
-    "kp": 0.025,
-    "ki": 0.008,
-    "kd": 0.025,
+    "kp": 0.015,
+    "ki": 0.006,
+    "kd": 0.012,
     "tilt_max_deg": 6.0,
     "integral_limit": 350.0,
     "integral_deadband_mm": 5.0,
@@ -124,7 +124,10 @@
     "pitch_trim_deg": 0.63,
     "backlash_roll_deg": 3.0,
     "backlash_pitch_deg": 3.0,
-    "backlash_hysteresis_deg": 0.5,
+    "backlash_hysteresis_deg": 0.35,
+    "backlash_ramp_deg": 3.0,
+    "controller_mode": "cascade_vel",
+    "cascade_v_max_mm_s": 45.0,
     "geofence_margin_mm": 18.0,
     "failsafe_timeout_ms": 500.0
   },

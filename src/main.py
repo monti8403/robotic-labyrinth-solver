@@ -308,7 +308,11 @@ def main() -> None:
     def render_hud_and_ui() -> None:
         is_open_plate = open_plate_var.get()
         use_carrot_now = (not is_open_plate) and carrot_var.get()
-        mode_tag = "OPEN-PLATE" if is_open_plate else ("MAZE (CARROT)" if use_carrot_now else "MAZE (WAYPOINTS)")
+        mode_tag = (
+            f"OPEN-PLATE ({cfg.control.controller_mode})"
+            if is_open_plate
+            else f"MAZE ({'CARROT' if use_carrot_now else 'WP'} | {cfg.control.controller_mode})"
+        )
         if latest_rect is not None:
             hud = latest_rect.copy()
             if (not is_open_plate) and edt_var.get() and cached_edt_color is not None:
@@ -633,16 +637,53 @@ def main() -> None:
     make_button(tr1, "Pitch -0.1°", lambda: nudge_trim("pitch", -0.1)).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 3))
     make_button(tr1, "Pitch +0.1°", lambda: nudge_trim("pitch", +0.1)).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
+    # Controller mode selector (3 live-selectable control laws for A/B/C bench testing)
+    ctrl_mode_row = tk.Frame(tune_card.body, bg=THEME["card"])
+    ctrl_mode_row.pack(fill=tk.X, pady=(0, 5))
+    ctrl_mode_btns: dict[str, tk.Button] = {}
+
+    def set_controller_mode(mode_key: str) -> None:
+        cfg.control.controller_mode = mode_key
+        pid.sync_from_config()
+        pid.reset(reset_backlash=False)
+        for k, btn in ctrl_mode_btns.items():
+            if k == mode_key:
+                btn.configure(bg=THEME["accent"], fg="#0B1220")
+            else:
+                btn.configure(bg=THEME["card_hover"], fg=THEME["fg"])
+        mark_dirty()
+        _solver_toast(f"CTRL: {mode_key.upper()}", "accent", 2.5)
+        print(
+            f"[INFO] Controller mode -> {mode_key} "
+            f"(ramp={pid.backlash_roll.ramp_deg:.2f} deg, hyst={cfg.control.backlash_hysteresis_deg:.2f} deg, "
+            f"v_max={cfg.control.cascade_v_max_mm_s:.0f} mm/s)."
+        )
+
+    for key, label in (
+        ("classic_pid", "Classic PID"),
+        ("smooth_pid", "Smooth PID"),
+        ("cascade_vel", "Cascade Vel"),
+    ):
+        b = make_button(ctrl_mode_row, label, lambda k=key: set_controller_mode(k))
+        b.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 3))
+        ctrl_mode_btns[key] = b
+    for k, btn in ctrl_mode_btns.items():
+        if k == cfg.control.controller_mode:
+            btn.configure(bg=THEME["accent"], fg="#0B1220")
+
     accept_var = tk.StringVar(value=f"{cfg.planner.acceptance_radius_mm:.1f}")
     lookahead_var = tk.StringVar(value=f"{cfg.planner.lookahead_mm:.1f}")
     backlash_r_var = tk.StringVar(value=f"{cfg.control.backlash_roll_deg:.2f}")
     backlash_p_var = tk.StringVar(value=f"{cfg.control.backlash_pitch_deg:.2f}")
     hyst_var = tk.StringVar(value=f"{cfg.control.backlash_hysteresis_deg:.2f}")
+    ramp_var = tk.StringVar(value=f"{cfg.control.backlash_ramp_deg:.2f}")
+    vmax_var = tk.StringVar(value=f"{cfg.control.cascade_v_max_mm_s:.0f}")
     int_lim_var = tk.StringVar(value=f"{cfg.control.integral_limit:.0f}")
 
     for row_fields in (
         (("Accept[mm]", accept_var), ("Carrot L[mm]", lookahead_var), ("IntLim", int_lim_var)),
         (("BkR[°]", backlash_r_var), ("BkP[°]", backlash_p_var), ("BkHyst[°]", hyst_var)),
+        (("BkRamp[°]", ramp_var), ("Vmax[mm/s]", vmax_var)),
     ):
         er = tk.Frame(tune_card.body, bg=THEME["card"])
         er.pack(fill=tk.X, pady=(2, 3))
@@ -668,6 +709,8 @@ def main() -> None:
             bkr = max(0.0, float(backlash_r_var.get().strip()))
             bkp = max(0.0, float(backlash_p_var.get().strip()))
             hyst = max(0.05, float(hyst_var.get().strip()))
+            ramp = max(0.0, float(ramp_var.get().strip()))
+            vmax = max(10.0, float(vmax_var.get().strip()))
             ilim = max(0.0, float(int_lim_var.get().strip()))
         except ValueError:
             _solver_toast("INVALID NUMBER", "red", 2.5)
@@ -677,6 +720,8 @@ def main() -> None:
         cfg.control.backlash_roll_deg = round(bkr, 2)
         cfg.control.backlash_pitch_deg = round(bkp, 2)
         cfg.control.backlash_hysteresis_deg = round(hyst, 2)
+        cfg.control.backlash_ramp_deg = round(ramp, 2)
+        cfg.control.cascade_v_max_mm_s = round(vmax, 1)
         cfg.control.integral_limit = round(ilim, 1)
         wp_mgr.acceptance_radius_mm = cfg.planner.acceptance_radius_mm
         carrot.acceptance_radius_mm = cfg.planner.acceptance_radius_mm
@@ -687,12 +732,14 @@ def main() -> None:
         backlash_r_var.set(f"{cfg.control.backlash_roll_deg:.2f}")
         backlash_p_var.set(f"{cfg.control.backlash_pitch_deg:.2f}")
         hyst_var.set(f"{cfg.control.backlash_hysteresis_deg:.2f}")
+        ramp_var.set(f"{cfg.control.backlash_ramp_deg:.2f}")
+        vmax_var.set(f"{cfg.control.cascade_v_max_mm_s:.0f}")
         int_lim_var.set(f"{cfg.control.integral_limit:.0f}")
         mark_dirty()
-        _solver_toast(f"APPLIED (L={look:.0f} Acc={acc:.0f} Bk={bkr:.1f}/{bkp:.1f} H={hyst:.2f})", "green", 3.0)
+        _solver_toast(f"APPLIED ({cfg.control.controller_mode} Rmp={ramp:.1f} V={vmax:.0f})", "green", 3.0)
         print(
-            f"[INFO] Applied live tuning: accept={acc:.1f} mm, lookahead={look:.1f} mm, "
-            f"backlash=({bkr:.2f}, {bkp:.2f}) deg, hyst={hyst:.2f} deg, integral_limit={ilim:.0f}."
+            f"[INFO] Applied live tuning ({cfg.control.controller_mode}): accept={acc:.1f} mm, lookahead={look:.1f} mm, "
+            f"backlash=({bkr:.2f}, {bkp:.2f}) deg, hyst={hyst:.2f}, ramp={ramp:.2f}, v_max={vmax:.0f}, int_lim={ilim:.0f}."
         )
 
     make_button(tune_card.body, "Apply Live Tuning", apply_bench_tuning, bg=THEME["card_hover"]).pack(fill=tk.X)

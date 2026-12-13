@@ -36,6 +36,7 @@ class SingleAxisPID:
         limit: float,
         integral_limit: float,
         integral_deadband_mm: float = 0.0,
+        zero_cross_bleed: float = 1.0,
     ) -> None:
         self.kp = kp
         self.ki = ki
@@ -43,12 +44,25 @@ class SingleAxisPID:
         self.limit = abs(limit)
         self.integral_limit = abs(integral_limit)
         self.integral_deadband_mm = max(0.0, float(integral_deadband_mm))
+        self.zero_cross_bleed = max(0.0, min(1.0, float(zero_cross_bleed)))
         self.integral = 0.0
+        self._prev_error = 0.0
 
     def reset(self) -> None:
         self.integral = 0.0
+        self._prev_error = 0.0
 
     def update(self, error_mm: float, vel_mm_s: float, dt_s: float) -> float:
+        # Bleed stale opposing integral on error sign reversal to prevent slingshot overshoot
+        if (
+            self.zero_cross_bleed < 1.0
+            and abs(error_mm) >= self.integral_deadband_mm
+            and (self._prev_error * error_mm) < 0.0
+        ):
+            self.integral *= self.zero_cross_bleed
+        if abs(error_mm) >= self.integral_deadband_mm:
+            self._prev_error = error_mm
+
         p_term = self.kp * error_mm
         d_term = -self.kd * vel_mm_s
         # Hold integral inside deadband to avoid slow limit-cycle hunting inside backlash
@@ -85,27 +99,40 @@ def axes_to_tilt(
 
 
 class BacklashCompensator:
-    """Single-axis feedforward backlash compensator with peak/valley direction hysteresis.
+    """Single-axis feedforward backlash compensator with peak/valley direction hysteresis
+    and optional continuous smooth ramp (`ramp_deg > 0`) to prevent bang-bang kicks.
 
-    Adds +backlash_deg/2 when commanding in the positive direction and -backlash_deg/2
-    when commanding in the negative direction. Flips direction only after retracing by
-    at least hysteresis_deg from the last extreme (peak/valley), avoiding camera-noise
-    chatter while still tracking slow monotonic ramps.
+    When `ramp_deg <= 0`: switches between +backlash_deg/2 and -backlash_deg/2 once the
+    command retraces by >= hysteresis_deg from the last extreme.
+    When `ramp_deg > 0`: uses a continuous play-operator inverse that stays 100% immune to
+    jitter within ±hysteresis_deg and ramps smoothly from -b/2 to +b/2 over `ramp_deg`.
     """
 
-    def __init__(self, backlash_deg: float = 0.0, hysteresis_deg: float = 0.15) -> None:
+    def __init__(
+        self,
+        backlash_deg: float = 0.0,
+        hysteresis_deg: float = 0.15,
+        ramp_deg: float = 0.0,
+    ) -> None:
         self.backlash_deg = max(0.0, float(backlash_deg))
         self.hysteresis_deg = max(0.0, float(hysteresis_deg))
+        self.ramp_deg = max(0.0, float(ramp_deg))
         self._direction: int = 0
+        self._state: float = 0.0
         self._anchor: Optional[float] = None
 
     def reset(self, anchor_deg: Optional[float] = None) -> None:
         self._direction = 0
+        self._state = 0.0
         self._anchor = float(anchor_deg) if anchor_deg is not None else None
 
     @property
     def direction(self) -> int:
         return self._direction
+
+    @property
+    def state(self) -> float:
+        return self._state if self.ramp_deg > 1e-9 else float(self._direction)
 
     def apply(self, cmd_deg: float) -> float:
         if self.backlash_deg <= 1e-9:
@@ -115,6 +142,16 @@ class BacklashCompensator:
             return cmd_deg
 
         eps = 1e-12
+        if self.ramp_deg > 1e-9:
+            delta = cmd_deg - self._anchor
+            if abs(delta) > self.hysteresis_deg - eps:
+                sign = 1.0 if delta > 0.0 else -1.0
+                excess = delta - sign * self.hysteresis_deg
+                self._state = max(-1.0, min(1.0, self._state + (2.0 / self.ramp_deg) * excess))
+                self._anchor = cmd_deg - sign * self.hysteresis_deg
+                self._direction = 1 if self._state > 0.05 else (-1 if self._state < -0.05 else 0)
+            return cmd_deg + 0.5 * self.backlash_deg * self._state
+
         if self._direction == 0:
             delta = cmd_deg - self._anchor
             if delta >= self.hysteresis_deg - eps:
@@ -138,10 +175,18 @@ class BacklashCompensator:
                 self._direction = 1
                 self._anchor = cmd_deg
 
+        self._state = float(self._direction)
         return cmd_deg + 0.5 * self.backlash_deg * self._direction
 
 
 class DecoupledDualPID:
+    """Dual-axis ball-on-plate controller supporting 3 live-selectable modes:
+    - 'classic_pid': Option A PID + step backlash compensator.
+    - 'smooth_pid':  Option A PID + continuous ramp backlash + zero-crossing integral bleed.
+    - 'cascade_vel': Outer position -> radially capped velocity ref (v_max) -> inner velocity PI
+                     + continuous ramp backlash (eliminates high-speed slingshots).
+    """
+
     def __init__(self, cfg: ControlConfig) -> None:
         self.cfg = cfg
         self.pid_x = SingleAxisPID(
@@ -150,20 +195,33 @@ class DecoupledDualPID:
         self.pid_y = SingleAxisPID(
             cfg.kp, cfg.ki, cfg.kd, cfg.tilt_max_deg, cfg.integral_limit, cfg.integral_deadband_mm
         )
-        self.backlash_roll = BacklashCompensator(cfg.backlash_roll_deg, cfg.backlash_hysteresis_deg)
-        self.backlash_pitch = BacklashCompensator(cfg.backlash_pitch_deg, cfg.backlash_hysteresis_deg)
+        self._vel_int_x = 0.0
+        self._vel_int_y = 0.0
+        self._prev_ev_x = 0.0
+        self._prev_ev_y = 0.0
+        self.backlash_roll = BacklashCompensator(cfg.backlash_roll_deg, cfg.backlash_hysteresis_deg, cfg.backlash_ramp_deg)
+        self.backlash_pitch = BacklashCompensator(cfg.backlash_pitch_deg, cfg.backlash_hysteresis_deg, cfg.backlash_ramp_deg)
+        self.sync_from_config()
         self.backlash_roll.reset(cfg.roll_trim_deg)
         self.backlash_pitch.reset(cfg.pitch_trim_deg)
 
     def reset(self, reset_backlash: bool = True) -> None:
         self.pid_x.reset()
         self.pid_y.reset()
+        self._vel_int_x = 0.0
+        self._vel_int_y = 0.0
+        self._prev_ev_x = 0.0
+        self._prev_ev_y = 0.0
         if reset_backlash:
             self.backlash_roll.reset(self.cfg.roll_trim_deg)
             self.backlash_pitch.reset(self.cfg.pitch_trim_deg)
 
     def sync_from_config(self) -> None:
-        """Sync live-edited ControlConfig gains and backlash parameters into runtime objects."""
+        """Sync live-edited ControlConfig mode, gains, and backlash parameters into runtime objects."""
+        mode = str(getattr(self.cfg, "controller_mode", "classic_pid"))
+        use_smooth = mode in ("smooth_pid", "cascade_vel")
+        bleed = 0.25 if mode == "smooth_pid" else 1.0
+        eff_ramp = max(1.2, float(self.cfg.backlash_ramp_deg)) if use_smooth else float(self.cfg.backlash_ramp_deg)
         for axis_pid in (self.pid_x, self.pid_y):
             axis_pid.kp = self.cfg.kp
             axis_pid.ki = self.cfg.ki
@@ -171,14 +229,58 @@ class DecoupledDualPID:
             axis_pid.limit = abs(self.cfg.tilt_max_deg)
             axis_pid.integral_limit = abs(self.cfg.integral_limit)
             axis_pid.integral_deadband_mm = max(0.0, float(self.cfg.integral_deadband_mm))
+            axis_pid.zero_cross_bleed = bleed
         self.backlash_roll.backlash_deg = max(0.0, float(self.cfg.backlash_roll_deg))
         self.backlash_roll.hysteresis_deg = max(0.0, float(self.cfg.backlash_hysteresis_deg))
+        self.backlash_roll.ramp_deg = max(0.0, eff_ramp) if use_smooth else 0.0
         self.backlash_pitch.backlash_deg = max(0.0, float(self.cfg.backlash_pitch_deg))
         self.backlash_pitch.hysteresis_deg = max(0.0, float(self.cfg.backlash_hysteresis_deg))
+        self.backlash_pitch.ramp_deg = max(0.0, eff_ramp) if use_smooth else 0.0
 
     def neutral_tilt(self) -> Tuple[float, float]:
         """Return software-leveled neutral (roll_trim_deg, pitch_trim_deg)."""
         return (self.cfg.roll_trim_deg, self.cfg.pitch_trim_deg)
+
+    def _update_cascade_vel(
+        self,
+        ex: float,
+        ey: float,
+        vx: float,
+        vy: float,
+        dt_s: float,
+    ) -> Tuple[float, float]:
+        # Outer position loop -> desired velocity capped radially at cascade_v_max_mm_s
+        k_pos = (self.cfg.kp / self.cfg.kd) if self.cfg.kd > 1e-6 else 1.0
+        k_vel = max(1e-4, self.cfg.kd)
+        k_ivel = max(0.0, self.cfg.ki)
+        v_max = max(10.0, float(self.cfg.cascade_v_max_mm_s))
+        lim = abs(self.cfg.tilt_max_deg)
+        int_lim = abs(self.cfg.integral_limit)
+        db = max(0.0, float(self.cfg.integral_deadband_mm))
+
+        vx_ref = k_pos * ex
+        vy_ref = k_pos * ey
+        v_mag = math.hypot(vx_ref, vy_ref)
+        if v_mag > v_max:
+            scale = v_max / v_mag
+            vx_ref *= scale
+            vy_ref *= scale
+
+        def _inner_pi(e_pos: float, ev: float, prev_ev: float, v_int: float) -> Tuple[float, float, float]:
+            # Bleed velocity integral when velocity error flips sign (prevents slingshot)
+            if (prev_ev * ev) < 0.0 and abs(ev) > 5.0:
+                v_int *= 0.25
+            ev_int = ev if abs(e_pos) >= db else 0.0
+            proposed = max(-int_lim, min(int_lim, v_int + ev_int * dt_s))
+            u_unsat = k_vel * ev + k_ivel * proposed
+            if -lim <= u_unsat <= lim or (u_unsat > lim and ev < 0.0) or (u_unsat < -lim and ev > 0.0):
+                v_int = proposed
+            u = max(-lim, min(lim, k_vel * ev + k_ivel * v_int))
+            return u, ev, v_int
+
+        ux, self._prev_ev_x, self._vel_int_x = _inner_pi(ex, vx_ref - vx, self._prev_ev_x, self._vel_int_x)
+        uy, self._prev_ev_y, self._vel_int_y = _inner_pi(ey, vy_ref - vy, self._prev_ev_y, self._vel_int_y)
+        return ux, uy
 
     def update(
         self,
@@ -189,8 +291,11 @@ class DecoupledDualPID:
     ) -> ControlOutput:
         ex = target_xy_mm[0] - pos_xy_mm[0]
         ey = target_xy_mm[1] - pos_xy_mm[1]
-        ux = self.pid_x.update(ex, vel_xy_mm_s[0], dt_s)
-        uy = self.pid_y.update(ey, vel_xy_mm_s[1], dt_s)
+        if str(getattr(self.cfg, "controller_mode", "classic_pid")) == "cascade_vel":
+            ux, uy = self._update_cascade_vel(ex, ey, vel_xy_mm_s[0], vel_xy_mm_s[1], dt_s)
+        else:
+            ux = self.pid_x.update(ex, vel_xy_mm_s[0], dt_s)
+            uy = self.pid_y.update(ey, vel_xy_mm_s[1], dt_s)
 
         roll_deg, pitch_deg = axes_to_tilt(ux, uy, self.cfg.invert_x, self.cfg.invert_y, self.cfg.swap_xy)
         roll_deg = self.backlash_roll.apply(roll_deg + self.cfg.roll_trim_deg)

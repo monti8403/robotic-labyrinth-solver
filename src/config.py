@@ -129,6 +129,9 @@ class ControlConfig:
     backlash_roll_deg: float = 0.0
     backlash_pitch_deg: float = 0.0
     backlash_hysteresis_deg: float = 0.15
+    backlash_ramp_deg: float = 0.0
+    controller_mode: str = "classic_pid"  # "classic_pid" | "smooth_pid" | "cascade_vel"
+    cascade_v_max_mm_s: float = 45.0
     geofence_margin_mm: float = 25.0
     failsafe_timeout_ms: float = 500.0
 

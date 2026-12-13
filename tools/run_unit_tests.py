@@ -687,6 +687,7 @@ def test_carrot_tracker_and_backlash_hysteresis() -> None:
 
     # 4) Trim-anchored BacklashCompensator fires on frame 1 when |u| >= hysteresis (no 3-5s startup lag!)
     cfg = SystemConfig()
+    cfg.control.controller_mode = "classic_pid"
     cfg.control.kp, cfg.control.ki, cfg.control.kd = 0.025, 0.008, 0.025
     cfg.control.roll_trim_deg, cfg.control.pitch_trim_deg = 1.18, 0.63
     cfg.control.backlash_roll_deg, cfg.control.backlash_pitch_deg = 3.0, 3.0
@@ -697,6 +698,55 @@ def test_carrot_tracker_and_backlash_hysteresis() -> None:
     assert pid.backlash_roll.direction == 1, f"Expected immediate frame-1 backlash trigger, got dir={pid.backlash_roll.direction}"
     assert out1.roll_deg > 1.18 + 0.80 + 1.4, f"Expected immediate +1.5 deg backlash on frame 1, got {out1.roll_deg}"
     print("[PASS] CarrotTracker (wall-riding, LOS corner clamp, goal hold) & trim-anchored 0.50 deg backlash verified")
+
+
+def test_smooth_ramp_pid_and_cascade_velocity() -> None:
+    # 1) Continuous ramp backlash: zero chatter on +/-0.25 deg jitter, NO violent 3 deg 1-frame step on reversal!
+    bc = BacklashCompensator(backlash_deg=3.0, hysteresis_deg=0.35, ramp_deg=1.5)
+    bc.reset(anchor_deg=1.0)
+    # Push steadily positive to saturate state = +1.0
+    for c in (1.5, 2.0, 2.5, 3.0):
+        bc.apply(c)
+    assert abs(bc.state - 1.0) < 1e-6
+    prev = bc.apply(3.0)
+    # Jitter +/-0.25 deg stays strictly inside +/-0.35 hysteresis -> 0 change in offset!
+    for j in (0.20, -0.25, 0.15, -0.22):
+        _ = bc.apply(3.0 + j)
+        assert abs(bc.state - 1.0) < 1e-6
+    # Moderate reversal (-0.65 deg -> 0.30 deg past deadband) moves state smoothly (no 3 deg jump!)
+    out_rev = bc.apply(2.35)
+    jump = abs(out_rev - prev)
+    assert jump < 1.5, f"Smooth ramp backlash jumped too much on small reversal: {jump:.2f} deg"
+    assert 0.3 < bc.state < 0.9
+
+    # 2) Smooth PID zero-crossing integral bleed drops stale opposing integral
+    cfg = SystemConfig()
+    cfg.control.controller_mode = "smooth_pid"
+    cfg.control.kp, cfg.control.ki, cfg.control.kd = 0.025, 0.008, 0.025
+    cfg.control.integral_limit = 350.0
+    cfg.control.integral_deadband_mm = 5.0
+    cfg.control.backlash_roll_deg, cfg.control.backlash_pitch_deg = 3.0, 3.0
+    cfg.control.backlash_hysteresis_deg, cfg.control.backlash_ramp_deg = 0.35, 1.5
+    pid = DecoupledDualPID(cfg.control)
+    for _ in range(40):
+        pid.update((130.0, 100.0), (100.0, 100.0), (0.0, 0.0), 0.05)
+    i_before = pid.pid_x.integral
+    assert i_before > 40.0
+    pid.update((130.0, 100.0), (140.0, 100.0), (20.0, 0.0), 0.05)  # crossed target: ex = -10 mm
+    assert pid.pid_x.integral < i_before * 0.35, f"Expected integral bleed on zero-cross: {i_before} -> {pid.pid_x.integral}"
+
+    # 3) Cascade Velocity mode caps desired speed radially at v_max=45 mm/s -> stops accelerating once v=45!
+    cfg.control.controller_mode = "cascade_vel"
+    cfg.control.cascade_v_max_mm_s = 45.0
+    pid.sync_from_config()
+    pid.reset()
+    # Huge 120 mm error, but ball is already cruising at 45 mm/s -> velocity error ev = 0 -> ux = 0!
+    out_cruise = pid.update((180.0, 100.0), (60.0, 100.0), (45.0, 0.0), 0.05)
+    assert abs(out_cruise.ux_deg) < 1e-6, f"Cascade Vel should not accelerate past v_max=45 mm/s, got ux={out_cruise.ux_deg}"
+    # Overspeed (v=80 mm/s) -> actively brakes even with positive 120 mm position error!
+    out_brake = pid.update((180.0, 100.0), (60.0, 100.0), (80.0, 0.0), 0.05)
+    assert out_brake.ux_deg < -0.5, f"Cascade Vel must brake overspeed, got ux={out_brake.ux_deg}"
+    print("[PASS] Smooth-Ramp PID (C1+C2) & Cascade Velocity controller (v_max cap & braking) verified")
 
 
 if __name__ == "__main__":
@@ -717,4 +767,5 @@ if __name__ == "__main__":
     test_dynamic_homography_roi_tracking()
     test_speckle_filter_and_segment_distance()
     test_carrot_tracker_and_backlash_hysteresis()
+    test_smooth_ramp_pid_and_cascade_velocity()
     print("\nALL UNIT TESTS PASSED.")
