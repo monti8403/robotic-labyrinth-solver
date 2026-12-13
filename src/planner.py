@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import heapq
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -25,6 +25,7 @@ class PlanResult:
     path_cells: List[Tuple[int, int]]
     waypoints_mm: List[Tuple[float, float]]
     expanded_nodes: int
+    path_mm: List[Tuple[float, float]] = field(default_factory=list)
 
 
 def point_to_segment_dist_mm(
@@ -184,5 +185,6 @@ def plan_centerline_astar(
         pruned.append(path[best_next])
         idx = best_next
 
+    path_mm = [((c + 0.5) * mm_per_cell, (r + 0.5) * mm_per_cell) for (r, c) in path]
     waypoints_mm = [((c + 0.5) * mm_per_cell, (r + 0.5) * mm_per_cell) for (r, c) in pruned]
-    return PlanResult(success=True, path_cells=path, waypoints_mm=waypoints_mm, expanded_nodes=expanded)
+    return PlanResult(success=True, path_cells=path, waypoints_mm=waypoints_mm, expanded_nodes=expanded, path_mm=path_mm)

@@ -99,9 +99,9 @@ class BacklashCompensator:
         self._direction: int = 0
         self._anchor: Optional[float] = None
 
-    def reset(self) -> None:
+    def reset(self, anchor_deg: Optional[float] = None) -> None:
         self._direction = 0
-        self._anchor = None
+        self._anchor = float(anchor_deg) if anchor_deg is not None else None
 
     @property
     def direction(self) -> int:
@@ -152,13 +152,15 @@ class DecoupledDualPID:
         )
         self.backlash_roll = BacklashCompensator(cfg.backlash_roll_deg, cfg.backlash_hysteresis_deg)
         self.backlash_pitch = BacklashCompensator(cfg.backlash_pitch_deg, cfg.backlash_hysteresis_deg)
+        self.backlash_roll.reset(cfg.roll_trim_deg)
+        self.backlash_pitch.reset(cfg.pitch_trim_deg)
 
     def reset(self, reset_backlash: bool = True) -> None:
         self.pid_x.reset()
         self.pid_y.reset()
         if reset_backlash:
-            self.backlash_roll.reset()
-            self.backlash_pitch.reset()
+            self.backlash_roll.reset(self.cfg.roll_trim_deg)
+            self.backlash_pitch.reset(self.cfg.pitch_trim_deg)
 
     def sync_from_config(self) -> None:
         """Sync live-edited ControlConfig gains and backlash parameters into runtime objects."""
@@ -238,3 +240,216 @@ class WaypointManager:
             else:
                 break
         return self.active_waypoint
+
+
+class CarrotTracker:
+    """Pure-pursuit moving-target ("carrot") tracker on a dense A* centerline polyline.
+
+    Projects the ball position onto a local arc-length window around previous progress `s`
+    (preventing cross-wall jumps into parallel corridors), advances smoothly even when the
+    ball slides along a corridor wall, and places the PID target `lookahead_mm` ahead on
+    the polyline (clamped to the final goal).
+    """
+
+    def __init__(
+        self,
+        lookahead_mm: float = 32.0,
+        acceptance_radius_mm: float = 14.0,
+        back_window_mm: float = 15.0,
+        fwd_window_mm: float = 55.0,
+    ) -> None:
+        self.lookahead_mm = max(2.0, float(lookahead_mm))
+        self.acceptance_radius_mm = max(1.0, float(acceptance_radius_mm))
+        self.back_window_mm = max(0.0, float(back_window_mm))
+        self.fwd_window_mm = max(5.0, float(fwd_window_mm))
+        self.path_mm: List[Tuple[float, float]] = []
+        self.cum_s: List[float] = []
+        self.total_length_mm: float = 0.0
+        self.progress_s: float = 0.0
+        self.cross_track_err_mm: float = 0.0
+        self.has_path_los: bool = True
+        self.goal_reached: bool = False
+        self._active_target: Optional[Tuple[float, float]] = None
+        self._initialized: bool = False
+
+    def set_path(self, path_mm: List[Tuple[float, float]]) -> None:
+        self.path_mm = list(path_mm)
+        self.cum_s = []
+        self.total_length_mm = 0.0
+        self.progress_s = 0.0
+        self.cross_track_err_mm = 0.0
+        self.has_path_los = True
+        self.goal_reached = False
+        self._initialized = False
+        if not self.path_mm:
+            self._active_target = None
+            return
+        self.cum_s = [0.0]
+        for i in range(1, len(self.path_mm)):
+            dx = self.path_mm[i][0] - self.path_mm[i - 1][0]
+            dy = self.path_mm[i][1] - self.path_mm[i - 1][1]
+            self.cum_s.append(self.cum_s[-1] + math.hypot(dx, dy))
+        self.total_length_mm = self.cum_s[-1]
+        self._active_target = self._sample_at_s(min(self.total_length_mm, self.lookahead_mm))
+
+    def resync_full_path(self) -> None:
+        """Allow next update() to project globally onto the full polyline (e.g. live mode switch)."""
+        self._initialized = False
+
+    @property
+    def active_target(self) -> Optional[Tuple[float, float]]:
+        return self._active_target
+
+    @property
+    def progress_pct(self) -> float:
+        if self.total_length_mm <= 1e-6:
+            return 100.0 if self.goal_reached else 0.0
+        return max(0.0, min(100.0, 100.0 * self.progress_s / self.total_length_mm))
+
+    def _sample_at_s(self, s_query: float) -> Tuple[float, float]:
+        if len(self.path_mm) == 1 or s_query <= 0.0:
+            return self.path_mm[0]
+        if s_query >= self.total_length_mm:
+            return self.path_mm[-1]
+        for i in range(len(self.cum_s) - 1):
+            s0, s1 = self.cum_s[i], self.cum_s[i + 1]
+            if s0 <= s_query <= s1:
+                ds = s1 - s0
+                alpha = (s_query - s0) / ds if ds > 1e-9 else 0.0
+                ax, ay = self.path_mm[i]
+                bx, by = self.path_mm[i + 1]
+                return (ax + alpha * (bx - ax), ay + alpha * (by - ay))
+        return self.path_mm[-1]
+
+    @staticmethod
+    def _has_free_los_mm(
+        ax: float,
+        ay: float,
+        bx: float,
+        by: float,
+        occupancy_grid: "object",
+        board_width_mm: float,
+    ) -> bool:
+        """Check whether the straight segment (ax,ay)->(bx,by) avoids inflated obstacle cells.
+
+        Starts checking slightly past the ball (skipping the ball's own cell if it touches a wall)
+        so a ball resting against a wall is never trapped at zero lookahead.
+        """
+        g_h, g_w = occupancy_grid.shape  # type: ignore[attr-defined]
+        mm_per_cell = board_width_mm / float(g_w)
+        dist = math.hypot(bx - ax, by - ay)
+        if dist <= 1e-6:
+            return True
+        steps = max(4, int(math.ceil(dist / (0.5 * mm_per_cell))))
+        # Skip the first ~4 mm around the ball center in case the ball touches an inflated border cell
+        start_i = min(steps, max(1, int(math.ceil(4.0 / (dist / steps)))))
+        for i in range(start_i, steps + 1):
+            t = i / float(steps)
+            px = ax + t * (bx - ax)
+            py = ay + t * (by - ay)
+            ic = max(0, min(g_w - 1, int(round(px / mm_per_cell - 0.5))))
+            ir = max(0, min(g_h - 1, int(round(py / mm_per_cell - 0.5))))
+            if occupancy_grid[ir, ic] != 0:  # type: ignore[index]
+                return False
+        return True
+
+    def update(
+        self,
+        x_mm: float,
+        y_mm: float,
+        occupancy_grid: Optional[object] = None,
+        board_width_mm: float = 0.0,
+    ) -> Optional[Tuple[float, float]]:
+        if not self.path_mm:
+            return None
+        if len(self.path_mm) == 1:
+            gx, gy = self.path_mm[0]
+            self.cross_track_err_mm = math.hypot(gx - x_mm, gy - y_mm)
+            if self.cross_track_err_mm <= self.acceptance_radius_mm:
+                self.goal_reached = True
+            self._active_target = (gx, gy)
+            return self._active_target
+
+        if self._initialized:
+            s_min = max(0.0, self.progress_s - self.back_window_mm)
+            s_max = min(self.total_length_mm, self.progress_s + self.fwd_window_mm)
+        else:
+            s_min = 0.0
+            s_max = self.total_length_mm
+
+        best_vis_dist = float("inf")
+        best_vis_s = self.progress_s
+        best_any_dist = float("inf")
+        best_any_s = self.progress_s
+        check_los = occupancy_grid is not None and board_width_mm > 0.0
+        for i in range(len(self.path_mm) - 1):
+            seg_s0 = self.cum_s[i]
+            seg_s1 = self.cum_s[i + 1]
+            if seg_s1 < s_min or seg_s0 > s_max:
+                continue
+            ax, ay = self.path_mm[i]
+            bx, by = self.path_mm[i + 1]
+            abx = bx - ax
+            aby = by - ay
+            denom = abx * abx + aby * aby
+            if denom <= 1e-12:
+                t = 0.0
+                px, py = ax, ay
+            else:
+                t = max(0.0, min(1.0, ((x_mm - ax) * abx + (y_mm - ay) * aby) / denom))
+                px = ax + t * abx
+                py = ay + t * aby
+            d = math.hypot(x_mm - px, y_mm - py)
+            s_here = seg_s0 + t * (seg_s1 - seg_s0)
+            if d < best_any_dist:
+                best_any_dist = d
+                best_any_s = s_here
+            if (not check_los) or self._has_free_los_mm(x_mm, y_mm, px, py, occupancy_grid, board_width_mm):
+                if d < best_vis_dist:
+                    best_vis_dist = d
+                    best_vis_s = s_here
+
+        self._initialized = True
+        if check_los and not math.isfinite(best_vis_dist):
+            # Wall separates the ball from the active path window (e.g. dead-end pocket):
+            # do NOT jump progress across walls; flag has_path_los=False so auto-replan rescues immediately.
+            self.has_path_los = False
+            self.cross_track_err_mm = best_any_dist if math.isfinite(best_any_dist) else 0.0
+        else:
+            self.has_path_los = True
+            self.progress_s = best_vis_s if math.isfinite(best_vis_dist) else best_any_s
+            self.cross_track_err_mm = best_vis_dist if math.isfinite(best_vis_dist) else (
+                best_any_dist if math.isfinite(best_any_dist) else 0.0
+            )
+
+        gx, gy = self.path_mm[-1]
+        if (
+            self.has_path_los
+            and math.hypot(gx - x_mm, gy - y_mm) <= self.acceptance_radius_mm
+            and ((not check_los) or self._has_free_los_mm(x_mm, y_mm, gx, gy, occupancy_grid, board_width_mm))
+        ):
+            self.goal_reached = True
+
+        s_target = self.total_length_mm if self.goal_reached else min(self.total_length_mm, self.progress_s + self.lookahead_mm)
+        target = self._sample_at_s(s_target)
+
+        # LOS-clamped lookahead: prevent carrot around a 90-deg corner from pulling the ball into the wall
+        if (not self.goal_reached) and check_los:
+            if not self._has_free_los_mm(x_mm, y_mm, target[0], target[1], occupancy_grid, board_width_mm):
+                s_floor = min(self.total_length_mm, self.progress_s + 6.0)
+                s_cand = s_target - 3.0
+                found_vis_target = False
+                while s_cand >= s_floor:
+                    cand = self._sample_at_s(s_cand)
+                    if self._has_free_los_mm(x_mm, y_mm, cand[0], cand[1], occupancy_grid, board_width_mm):
+                        target = cand
+                        found_vis_target = True
+                        break
+                    s_cand -= 3.0
+                if not found_vis_target:
+                    target = self._sample_at_s(s_floor)
+                    if not self._has_free_los_mm(x_mm, y_mm, target[0], target[1], occupancy_grid, board_width_mm):
+                        self.has_path_los = False
+
+        self._active_target = target
+        return self._active_target

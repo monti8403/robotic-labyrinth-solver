@@ -108,6 +108,8 @@ class PlannerConfig:
     edt_weight: float = 3.0
     los_min_clearance_mm: float = 2.0
     acceptance_radius_mm: float = 8.0
+    use_carrot: bool = True
+    lookahead_mm: float = 32.0
     goal_xy_mm: List[float] = field(default_factory=lambda: [180.0, 180.0])
 
 

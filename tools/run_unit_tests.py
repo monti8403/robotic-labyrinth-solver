@@ -24,7 +24,7 @@ if str(ROOT) not in sys.path:
 
 from src.actuator import closed_form_ik_deg
 from src.config import SystemConfig
-from src.control import BacklashCompensator, DecoupledDualPID, WaypointManager
+from src.control import BacklashCompensator, CarrotTracker, DecoupledDualPID, WaypointManager
 from src.logger import CSV_COLUMNS, RunLogger
 from src.planner import plan_centerline_astar, point_to_segment_dist_mm
 from src.ui_calibration import count_marker_candidates
@@ -609,6 +609,96 @@ def test_speckle_filter_and_segment_distance() -> None:
     print("[PASS] Wall speckle filter (<35 px^2) & off-path segment distance verified")
 
 
+def test_carrot_tracker_and_backlash_hysteresis() -> None:
+    # 1) U-shaped serpentine path with two parallel corridors separated by 24 mm:
+    #    Start (20,20) -> (120,20) -> (120,44) -> (20,44)
+    path: list[tuple[float, float]] = []
+    for x in range(20, 121, 2):
+        path.append((float(x), 20.0))
+    for y in range(22, 45, 2):
+        path.append((120.0, float(y)))
+    for x in range(118, 19, -2):
+        path.append((float(x), 44.0))
+
+    ct = CarrotTracker(lookahead_mm=30.0, acceptance_radius_mm=14.0)
+    ct.set_path(path)
+    # Ball starts at (20, 20) -> carrot at (50, 20)
+    t0 = ct.update(20.0, 20.0)
+    assert t0 is not None and abs(t0[0] - 50.0) < 0.5 and abs(t0[1] - 20.0) < 0.5
+    # Ball rides 14 mm off centerline (y=34, closer to return corridor y=44!) at x=45:
+    # Local arc-length window MUST prevent jumping to the return corridor!
+    t1 = ct.update(45.0, 34.0)
+    assert t1 is not None and abs(ct.progress_s - 25.0) < 1.0 and abs(t1[0] - 75.0) < 1.0 and abs(t1[1] - 20.0) < 1.0
+    assert abs(ct.cross_track_err_mm - 14.0) < 0.5
+
+    # Advance around turn to goal and verify goal_reached + hold at goal
+    for bx, by in ((80.0, 22.0), (118.0, 25.0), (118.0, 44.0), (75.0, 44.0), (35.0, 44.0), (28.0, 44.0)):
+        tg = ct.update(bx, by)
+    assert ct.goal_reached and tg == (20.0, 44.0)
+
+    # 2) BacklashCompensator with hysteresis=0.50 deg ignores +/-0.18 deg camera/D-term jitter (0 flips!)
+    bc = BacklashCompensator(backlash_deg=3.0, hysteresis_deg=0.50)
+    bc.apply(0.0)
+    bc.apply(3.8)  # latches dir = +1
+    assert bc.direction == 1
+    flips = 0
+    prev_out = bc.apply(3.8)
+    for jitter in (0.15, -0.18, 0.12, -0.17, 0.18, -0.15, 0.10, -0.16):
+        out = bc.apply(3.8 + jitter)
+        if abs(out - prev_out) > 2.0:
+            flips += 1
+        prev_out = out
+    assert flips == 0 and bc.direction == 1, f"Expected 0 jitter flips, got {flips}"
+    # Genuine reversal >0.50 deg flips cleanly
+    out_rev = bc.apply(3.2)
+    assert bc.direction == -1 and abs(out_rev - (3.2 - 1.5)) < 1e-9
+
+    # 3) LOS-clamped Carrot: wall corner blocks direct diagonal to s+32 mm, so carrot stays before corner
+    occ = np.zeros((100, 100), dtype=np.uint8)
+    # Vertical inflated wall at x=114..136 mm (cols 57..68), y=0..118 mm (rows 0..59)
+    occ[0:59, 57:68] = 1
+    l_path: list[tuple[float, float]] = [(110.0, float(y)) for y in range(80, 125, 2)] + [
+        (float(x), 124.0) for x in range(112, 161, 2)
+    ]
+    ct_los = CarrotTracker(lookahead_mm=36.0, acceptance_radius_mm=14.0)
+    ct_los.set_path(l_path)
+    # Ball at (110, 100): unclamped s+36 would be (122, 124) cutting straight across wall corner (114..136, y<118)!
+    # LOS-clamped target must stay before the corner (x <= 114 mm, pulling down past the wall tip)
+    t_los = ct_los.update(110.0, 100.0, occupancy_grid=occ, board_width_mm=200.0)
+    assert t_los is not None and t_los[0] <= 114.0 and t_los[1] > 106.0, f"LOS clamp failed: {t_los}"
+
+    # 3b) Dead-end U-pocket behind a solid horizontal wall: MUST NOT jump across wall and MUST flag has_path_los=False
+    occ_u = np.zeros((100, 100), dtype=np.uint8)
+    # Horizontal ceiling wall at y=30..44 mm (rows 15..22), x=20..64 mm (cols 10..32) + right wall x=58..68, y=30..70
+    occ_u[15:22, 10:34] = 1
+    occ_u[15:35, 29:34] = 1
+    u_path: list[tuple[float, float]] = (
+        [(76.0, float(y)) for y in range(80, 23, -2)] + [(float(x), 24.0) for x in range(74, 27, -2)]
+    )
+    ct_u = CarrotTracker(lookahead_mm=32.0, acceptance_radius_mm=14.0)
+    ct_u.set_path(u_path)
+    ct_u.update(76.0, 50.0, occupancy_grid=occ_u, board_width_mm=200.0)
+    s_before = ct_u.progress_s
+    assert ct_u.has_path_los is True
+    # Ball slips into U-pocket at (49.5, 50.9): separated by walls from BOTH y=24 corridor AND x=76 corridor
+    ct_u.update(49.5, 50.9, occupancy_grid=occ_u, board_width_mm=200.0)
+    assert ct_u.has_path_los is False, "Expected has_path_los=False inside wall-separated U-pocket!"
+    assert abs(ct_u.progress_s - s_before) < 1e-6, "Carrot must NOT jump progress across solid walls!"
+
+    # 4) Trim-anchored BacklashCompensator fires on frame 1 when |u| >= hysteresis (no 3-5s startup lag!)
+    cfg = SystemConfig()
+    cfg.control.kp, cfg.control.ki, cfg.control.kd = 0.025, 0.008, 0.025
+    cfg.control.roll_trim_deg, cfg.control.pitch_trim_deg = 1.18, 0.63
+    cfg.control.backlash_roll_deg, cfg.control.backlash_pitch_deg = 3.0, 3.0
+    cfg.control.backlash_hysteresis_deg = 0.50
+    cfg.control.invert_x, cfg.control.invert_y = True, True
+    pid = DecoupledDualPID(cfg.control)
+    out1 = pid.update((100.0, 132.0), (100.0, 100.0), (0.0, 0.0), 0.05)  # ey=+32 -> u_y=+0.80 > 0.50 hyst
+    assert pid.backlash_roll.direction == 1, f"Expected immediate frame-1 backlash trigger, got dir={pid.backlash_roll.direction}"
+    assert out1.roll_deg > 1.18 + 0.80 + 1.4, f"Expected immediate +1.5 deg backlash on frame 1, got {out1.roll_deg}"
+    print("[PASS] CarrotTracker (wall-riding, LOS corner clamp, goal hold) & trim-anchored 0.50 deg backlash verified")
+
+
 if __name__ == "__main__":
     test_closed_form_ik()
     test_synthetic_vision_and_planner()
@@ -626,4 +716,5 @@ if __name__ == "__main__":
     test_unified_gui_helpers()
     test_dynamic_homography_roi_tracking()
     test_speckle_filter_and_segment_distance()
+    test_carrot_tracker_and_backlash_hysteresis()
     print("\nALL UNIT TESTS PASSED.")

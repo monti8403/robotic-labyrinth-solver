@@ -23,7 +23,7 @@ import numpy as np
 
 from .actuator import EnricoESP32Actuator, create_actuator
 from .config import DEFAULT_CONFIG_PATH, SystemConfig
-from .control import DecoupledDualPID, WaypointManager
+from .control import CarrotTracker, DecoupledDualPID, WaypointManager
 from .logger import RunLogger
 from .planner import PlanResult, plan_centerline_astar, point_to_segment_dist_mm
 from .ui_calibration import CalibrationTab, count_marker_candidates
@@ -128,6 +128,10 @@ def main() -> None:
     lpf = FirstOrderLowPassFilter(cutoff_hz=cfg.filter.lpf_cutoff_hz)
     pid = DecoupledDualPID(cfg.control)
     wp_mgr = WaypointManager(acceptance_radius_mm=cfg.planner.acceptance_radius_mm)
+    carrot = CarrotTracker(
+        lookahead_mm=cfg.planner.lookahead_mm,
+        acceptance_radius_mm=cfg.planner.acceptance_radius_mm,
+    )
     actuator = create_actuator(backend=backend, port=port, baud=cfg.actuator.baud)
 
     logs_dir = Path(args.config).resolve().parent.parent / "logs"
@@ -207,6 +211,7 @@ def main() -> None:
 
     open_plate_var = tk.BooleanVar(value=args.open_plate)
     dyn_h_var = tk.BooleanVar(value=cfg.board.dynamic_homography)
+    carrot_var = tk.BooleanVar(value=cfg.planner.use_carrot)
     edt_var = tk.BooleanVar(value=False)
     gf_var = tk.BooleanVar(value=geofence_mm > 0.0)
 
@@ -228,6 +233,7 @@ def main() -> None:
         with plan_lock:
             pending_plan = None
         wp_mgr.set_waypoints([])
+        carrot.set_path([])
         ui_dirty = True
 
     def _on_calib_vision_changed() -> None:
@@ -301,7 +307,8 @@ def main() -> None:
 
     def render_hud_and_ui() -> None:
         is_open_plate = open_plate_var.get()
-        mode_tag = "OPEN-PLATE" if is_open_plate else "MAZE SOLVER"
+        use_carrot_now = (not is_open_plate) and carrot_var.get()
+        mode_tag = "OPEN-PLATE" if is_open_plate else ("MAZE (CARROT)" if use_carrot_now else "MAZE (WAYPOINTS)")
         if latest_rect is not None:
             hud = latest_rect.copy()
             if (not is_open_plate) and edt_var.get() and cached_edt_color is not None:
@@ -320,14 +327,30 @@ def main() -> None:
                     1,
                 )
             if plan is not None and plan.success:
-                pts_px = [(int(round(wx * ppm)), int(round(wy * ppm))) for wx, wy in plan.waypoints_mm]
-                for p1, p2 in zip(pts_px[:-1], pts_px[1:]):
-                    cv2.line(hud, p1, p2, (255, 160, 0), 2)
-                for i, pt in enumerate(pts_px):
-                    col = (0, 255, 255) if i == wp_mgr.idx else (0, 120, 255)
-                    cv2.circle(hud, pt, 5, col, -1)
-                    if i == wp_mgr.idx:
-                        cv2.circle(hud, pt, int(round(cfg.planner.acceptance_radius_mm * ppm)), (0, 255, 255), 1)
+                if use_carrot_now and carrot.path_mm:
+                    dense_px = [(int(round(px * ppm)), int(round(py * ppm))) for px, py in carrot.path_mm]
+                    for p1, p2 in zip(dense_px[:-1], dense_px[1:]):
+                        cv2.line(hud, p1, p2, (255, 160, 0), 2)
+                    g_end = dense_px[-1]
+                    cv2.circle(hud, g_end, int(round(cfg.planner.acceptance_radius_mm * ppm)), (0, 255, 255), 1)
+                    if carrot.active_target is not None:
+                        cx_px = int(round(carrot.active_target[0] * ppm))
+                        cy_px = int(round(carrot.active_target[1] * ppm))
+                        if last_ball_found:
+                            bx_px, by_px = int(round(last_fx * ppm)), int(round(last_fy * ppm))
+                            line_col = (0, 255, 255) if carrot.has_path_los else (0, 0, 255)
+                            cv2.line(hud, (bx_px, by_px), (cx_px, cy_px), line_col, 2 if not carrot.has_path_los else 1)
+                        cv2.circle(hud, (cx_px, cy_px), 6, (0, 255, 255), -1)
+                        cv2.circle(hud, (cx_px, cy_px), 9, (0, 200, 255), 1)
+                else:
+                    pts_px = [(int(round(wx * ppm)), int(round(wy * ppm))) for wx, wy in plan.waypoints_mm]
+                    for p1, p2 in zip(pts_px[:-1], pts_px[1:]):
+                        cv2.line(hud, p1, p2, (255, 160, 0), 2)
+                    for i, pt in enumerate(pts_px):
+                        col = (0, 255, 255) if i == wp_mgr.idx else (0, 120, 255)
+                        cv2.circle(hud, pt, 5, col, -1)
+                        if i == wp_mgr.idx:
+                            cv2.circle(hud, pt, int(round(cfg.planner.acceptance_radius_mm * ppm)), (0, 255, 255), 1)
 
             gx, gy = int(round(goal_mm[0] * ppm)), int(round(goal_mm[1] * ppm))
             cv2.drawMarker(hud, (gx, gy), (255, 0, 255), cv2.MARKER_STAR, 14, 2)
@@ -340,6 +363,7 @@ def main() -> None:
             video_pane.update_frame(hud)
 
         now = time.perf_counter()
+        goal_reached_now = carrot.goal_reached if use_carrot_now else wp_mgr.goal_reached
         status = "PWM OFF" if not pwm_active else ("ACTIVE" if control_active else "HOLD")
         if last_geofence_tripped:
             status += " [GEOFENCE]"
@@ -347,7 +371,7 @@ def main() -> None:
             status += " [FAILSAFE]"
         elif plan_in_progress:
             status += " [PLANNING]"
-        elif wp_mgr.goal_reached and not is_open_plate:
+        elif goal_reached_now and not is_open_plate:
             status += " [GOAL]"
 
         if now < solver_toast_until and solver_toast_text:
@@ -364,7 +388,15 @@ def main() -> None:
         telemetry.set("Trim (R / P)", f"{cfg.control.roll_trim_deg:+.2f}° / {cfg.control.pitch_trim_deg:+.2f}°")
         telemetry.set("Ball (x, y)", f"{last_fx:.1f}, {last_fy:.1f} mm" if last_ball_found else "NOT FOUND")
         telemetry.set("Velocity", f"{last_vx:+.1f}, {last_vy:+.1f} mm/s" if last_ball_found else "--")
-        telemetry.set("Waypoint", f"{wp_mgr.idx}/{max(0, len(wp_mgr.waypoints) - 1)}" if wp_mgr.waypoints else "--")
+        if use_carrot_now:
+            wp_txt = (
+                f"{carrot.progress_pct:.0f}% (L={cfg.planner.lookahead_mm:.0f}mm, e={carrot.cross_track_err_mm:.0f}mm)"
+                if carrot.path_mm
+                else "--"
+            )
+        else:
+            wp_txt = f"{wp_mgr.idx}/{max(0, len(wp_mgr.waypoints) - 1)}" if wp_mgr.waypoints else "--"
+        telemetry.set("Waypoint", wp_txt)
         telemetry.set("Dynamic H", last_dyn_h_status)
         telemetry.set("Solver Mode", mode_tag)
 
@@ -384,8 +416,15 @@ def main() -> None:
         with plan_lock:
             pending_plan = None
         if is_open_plate and last_ball_found:
-            plan = PlanResult(success=True, path_cells=[], waypoints_mm=[(last_fx, last_fy), goal_mm], expanded_nodes=0)
+            plan = PlanResult(
+                success=True,
+                path_cells=[],
+                waypoints_mm=[(last_fx, last_fy), goal_mm],
+                expanded_nodes=0,
+                path_mm=[(last_fx, last_fy), goal_mm],
+            )
             wp_mgr.set_waypoints(plan.waypoints_mm)
+            carrot.set_path(plan.path_mm)
             print(f"[INFO] Open-plate target set to ({goal_mm[0]:.1f}, {goal_mm[1]:.1f}) mm.")
         elif (not is_open_plate) and maze_map is not None and last_ball_found and latest_rect is not None:
             _launch_astar_async(plan_gen, maze_map, (last_fx, last_fy), goal_mm, latest_rect.copy())
@@ -571,7 +610,16 @@ def main() -> None:
         mark_dirty()
         _solver_toast("DYNAMIC H(t) ON" if cfg.board.dynamic_homography else "STATIC H0", "accent", 2.0)
 
+    def toggle_carrot() -> None:
+        cfg.planner.use_carrot = bool(carrot_var.get())
+        if cfg.planner.use_carrot:
+            carrot.resync_full_path()
+        mark_dirty()
+        _solver_toast("TRACKER: CARROT (dense A*)" if cfg.planner.use_carrot else "TRACKER: WAYPOINTS", "accent", 2.5)
+        print(f"[INFO] Path tracker switched to {'CARROT (L=' + str(cfg.planner.lookahead_mm) + ' mm)' if cfg.planner.use_carrot else 'WAYPOINTS'}.")
+
     make_checkbutton(ctrl_card.body, "Dynamic H(t) per-frame tracking", dyn_h_var, toggle_dyn_h).pack(fill=tk.X)
+    make_checkbutton(ctrl_card.body, "Carrot Pure Pursuit (dense A*)", carrot_var, toggle_carrot).pack(fill=tk.X)
     make_checkbutton(ctrl_card.body, "Open-Plate Mode (M3, ignore walls)", open_plate_var, toggle_open_plate).pack(fill=tk.X)
     make_checkbutton(ctrl_card.body, "Show EDT Clearance Heatmap (e)", edt_var, mark_dirty).pack(fill=tk.X)
     make_checkbutton(ctrl_card.body, "Enable Border Geofence (g)", gf_var, toggle_geofence).pack(fill=tk.X)
@@ -586,56 +634,65 @@ def main() -> None:
     make_button(tr1, "Pitch +0.1°", lambda: nudge_trim("pitch", +0.1)).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
     accept_var = tk.StringVar(value=f"{cfg.planner.acceptance_radius_mm:.1f}")
+    lookahead_var = tk.StringVar(value=f"{cfg.planner.lookahead_mm:.1f}")
     backlash_r_var = tk.StringVar(value=f"{cfg.control.backlash_roll_deg:.2f}")
     backlash_p_var = tk.StringVar(value=f"{cfg.control.backlash_pitch_deg:.2f}")
+    hyst_var = tk.StringVar(value=f"{cfg.control.backlash_hysteresis_deg:.2f}")
     int_lim_var = tk.StringVar(value=f"{cfg.control.integral_limit:.0f}")
 
-    er = tk.Frame(tune_card.body, bg=THEME["card"])
-    er.pack(fill=tk.X, pady=(2, 4))
-    for lbl_txt, var in (
-        ("Accept[mm]", accept_var),
-        ("BkR[°]", backlash_r_var),
-        ("BkP[°]", backlash_p_var),
-        ("IntLim", int_lim_var),
+    for row_fields in (
+        (("Accept[mm]", accept_var), ("Carrot L[mm]", lookahead_var), ("IntLim", int_lim_var)),
+        (("BkR[°]", backlash_r_var), ("BkP[°]", backlash_p_var), ("BkHyst[°]", hyst_var)),
     ):
-        cell = tk.Frame(er, bg=THEME["card"])
-        cell.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 3))
-        tk.Label(cell, text=lbl_txt, bg=THEME["card"], fg=THEME["muted"], font=FONT_UI).pack(anchor="w")
-        tk.Entry(
-            cell,
-            textvariable=var,
-            width=6,
-            bg=THEME["panel"],
-            fg=THEME["fg"],
-            insertbackground=THEME["fg"],
-            relief="flat",
-            font=FONT_MONO,
-        ).pack(fill=tk.X)
+        er = tk.Frame(tune_card.body, bg=THEME["card"])
+        er.pack(fill=tk.X, pady=(2, 3))
+        for lbl_txt, var in row_fields:
+            cell = tk.Frame(er, bg=THEME["card"])
+            cell.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 3))
+            tk.Label(cell, text=lbl_txt, bg=THEME["card"], fg=THEME["muted"], font=FONT_UI).pack(anchor="w")
+            tk.Entry(
+                cell,
+                textvariable=var,
+                width=6,
+                bg=THEME["panel"],
+                fg=THEME["fg"],
+                insertbackground=THEME["fg"],
+                relief="flat",
+                font=FONT_MONO,
+            ).pack(fill=tk.X)
 
     def apply_bench_tuning() -> None:
         try:
             acc = max(1.0, float(accept_var.get().strip()))
+            look = max(5.0, float(lookahead_var.get().strip()))
             bkr = max(0.0, float(backlash_r_var.get().strip()))
             bkp = max(0.0, float(backlash_p_var.get().strip()))
+            hyst = max(0.05, float(hyst_var.get().strip()))
             ilim = max(0.0, float(int_lim_var.get().strip()))
         except ValueError:
             _solver_toast("INVALID NUMBER", "red", 2.5)
             return
         cfg.planner.acceptance_radius_mm = round(acc, 2)
+        cfg.planner.lookahead_mm = round(look, 1)
         cfg.control.backlash_roll_deg = round(bkr, 2)
         cfg.control.backlash_pitch_deg = round(bkp, 2)
+        cfg.control.backlash_hysteresis_deg = round(hyst, 2)
         cfg.control.integral_limit = round(ilim, 1)
         wp_mgr.acceptance_radius_mm = cfg.planner.acceptance_radius_mm
+        carrot.acceptance_radius_mm = cfg.planner.acceptance_radius_mm
+        carrot.lookahead_mm = cfg.planner.lookahead_mm
         pid.sync_from_config()
         accept_var.set(f"{cfg.planner.acceptance_radius_mm:.1f}")
+        lookahead_var.set(f"{cfg.planner.lookahead_mm:.1f}")
         backlash_r_var.set(f"{cfg.control.backlash_roll_deg:.2f}")
         backlash_p_var.set(f"{cfg.control.backlash_pitch_deg:.2f}")
+        hyst_var.set(f"{cfg.control.backlash_hysteresis_deg:.2f}")
         int_lim_var.set(f"{cfg.control.integral_limit:.0f}")
         mark_dirty()
-        _solver_toast(f"APPLIED (Acc={acc:.1f} Bk={bkr:.2f}/{bkp:.2f} I={ilim:.0f})", "green", 3.0)
+        _solver_toast(f"APPLIED (L={look:.0f} Acc={acc:.0f} Bk={bkr:.1f}/{bkp:.1f} H={hyst:.2f})", "green", 3.0)
         print(
-            f"[INFO] Applied live tuning: acceptance_radius={acc:.1f} mm, "
-            f"backlash=({bkr:.2f}, {bkp:.2f}) deg, integral_limit={ilim:.0f}."
+            f"[INFO] Applied live tuning: accept={acc:.1f} mm, lookahead={look:.1f} mm, "
+            f"backlash=({bkr:.2f}, {bkp:.2f}) deg, hyst={hyst:.2f} deg, integral_limit={ilim:.0f}."
         )
 
     make_button(tune_card.body, "Apply Live Tuning", apply_bench_tuning, bg=THEME["card_hover"]).pack(fill=tk.X)
@@ -772,8 +829,12 @@ def main() -> None:
                 plan = res
                 if res.success:
                     wp_mgr.set_waypoints(res.waypoints_mm)
+                    carrot.set_path(res.path_mm if res.path_mm else res.waypoints_mm)
                     wps_rounded = [(round(wx, 2), round(wy, 2)) for wx, wy in res.waypoints_mm]
-                    print(f"[INFO] A* solved in {plan_ms:.2f} ms ({res.expanded_nodes} nodes, {len(res.waypoints_mm)} wps).")
+                    print(
+                        f"[INFO] A* solved in {plan_ms:.2f} ms ({res.expanded_nodes} nodes, "
+                        f"{len(res.path_mm)} dense pts, {len(res.waypoints_mm)} wps)."
+                    )
                     print(f"[INFO] Waypoints (mm): {wps_rounded}")
                 else:
                     _solver_toast("A* NO PATH — adjust Goal or Wall Mode", "amber", 3.5)
@@ -861,53 +922,73 @@ def main() -> None:
 
         if plan is None and det.found and not plan_in_progress:
             if is_open_plate:
-                plan = PlanResult(success=True, path_cells=[], waypoints_mm=[(fx, fy), goal_mm], expanded_nodes=0)
+                plan = PlanResult(
+                    success=True,
+                    path_cells=[],
+                    waypoints_mm=[(fx, fy), goal_mm],
+                    expanded_nodes=0,
+                    path_mm=[(fx, fy), goal_mm],
+                )
                 wp_mgr.set_waypoints(plan.waypoints_mm)
+                carrot.set_path(plan.path_mm)
                 print(f"[INFO] Open-plate target set to ({goal_mm[0]:.1f}, {goal_mm[1]:.1f}) mm.")
             elif maze_map is not None:
                 _launch_astar_async(plan_gen, maze_map, (fx, fy), goal_mm, rect.copy())
 
-        # Smart Maze Auto-Replan: rescue ball ONLY if it overshoots off the active path (>30 mm for 1.5 s).
-        # Never wipe the integral while the ball is on-path overcoming static friction/glue ridges.
+        use_carrot_now = (not is_open_plate) and carrot_var.get()
+        tracker_goal_reached = carrot.goal_reached if use_carrot_now else wp_mgr.goal_reached
+        tracker_has_target = (carrot.active_target is not None) if use_carrot_now else (wp_mgr.active_waypoint is not None)
+
+        # Smart Maze Auto-Replan: rescue ball if it overshoots off-path (>25 mm) OR is separated from
+        # the active path by a wall (has_path_los=False, e.g. dead-end pocket) for 1.2 s.
+        # Never wipe the integral while the ball has clean LOS on-path overcoming static friction.
         if (
             pwm_active
             and control_active
             and (not is_open_plate)
             and det.found
-            and (not wp_mgr.goal_reached)
+            and (not tracker_goal_reached)
             and (not plan_in_progress)
             and maze_map is not None
-            and wp_mgr.active_waypoint is not None
+            and tracker_has_target
         ):
-            if wp_mgr.idx != last_tracked_wp_idx:
-                last_tracked_wp_idx = wp_mgr.idx
-                offpath_since_t = None
+            wall_blocked = False
+            if use_carrot_now:
+                seg_dist = carrot.cross_track_err_mm if carrot._initialized else 0.0
+                wall_blocked = carrot._initialized and (not carrot.has_path_los)
+            else:
+                if wp_mgr.idx != last_tracked_wp_idx:
+                    last_tracked_wp_idx = wp_mgr.idx
+                    offpath_since_t = None
+                awx, awy = wp_mgr.active_waypoint  # type: ignore[misc]
+                prev_wp = wp_mgr.waypoints[max(0, wp_mgr.idx - 1)]
+                seg_dist = point_to_segment_dist_mm(fx, fy, prev_wp[0], prev_wp[1], awx, awy)
+                wall_blocked = not CarrotTracker._has_free_los_mm(
+                    fx, fy, awx, awy, maze_map.occupancy_grid, cfg.board.width_mm
+                )
 
-            awx, awy = wp_mgr.active_waypoint
-            prev_wp = wp_mgr.waypoints[max(0, wp_mgr.idx - 1)]
-            seg_dist = point_to_segment_dist_mm(fx, fy, prev_wp[0], prev_wp[1], awx, awy)
-
-            if seg_dist > 30.0:
+            if seg_dist > 25.0 or wall_blocked:
                 if offpath_since_t is None:
                     offpath_since_t = t4
             else:
                 offpath_since_t = None
 
-            if offpath_since_t is not None and (t4 - offpath_since_t) >= 1.5 and (t4 - last_auto_replan_t) >= 3.0:
+            if offpath_since_t is not None and (t4 - offpath_since_t) >= 1.2 and (t4 - last_auto_replan_t) >= 2.5:
                 last_auto_replan_t = t4
                 offpath_since_t = None
                 plan_gen += 1
                 pid.reset(reset_backlash=False)
                 _launch_astar_async(plan_gen, maze_map, (fx, fy), goal_mm, rect.copy())
-                _solver_toast(f"AUTO-REPLAN (off-path {seg_dist:.0f} mm)", "amber", 2.5)
-                print(f"[INFO] Auto-replanning A* from ({fx:.1f}, {fy:.1f}) mm: off-path ({seg_dist:.0f} mm).")
+                reason = "wall-blocked" if wall_blocked else f"off-path {seg_dist:.0f} mm"
+                _solver_toast(f"AUTO-REPLAN ({reason})", "amber", 2.5)
+                print(f"[INFO] Auto-replanning A* from ({fx:.1f}, {fy:.1f}) mm: {reason}.")
         else:
             offpath_since_t = None
 
         failsafe = 0
         geofence_tripped = False
         roll_cmd, pitch_cmd = pid.neutral_tilt()
-        active_wp = wp_mgr.active_waypoint
+        active_wp = carrot.active_target if use_carrot_now else wp_mgr.active_waypoint
         lost_ms = (t4 - last_ball_seen_t) * 1000.0
         active_margin = geofence_mm if gf_var.get() else 0.0
         in_safe_zone = (not det.found) or is_in_geofence(fx, fy, cfg.board.width_mm, active_margin, cfg.board.height_mm)
@@ -927,10 +1008,19 @@ def main() -> None:
             prev_ball_found = False
             roll_cmd, pitch_cmd = pid.neutral_tilt()
         elif det.found and active_wp is not None:
-            active_wp = wp_mgr.update(fx, fy)
-            if wp_mgr.goal_reached and not is_open_plate:
-                roll_cmd, pitch_cmd = pid.neutral_tilt()
-            elif active_wp is not None:
+            if use_carrot_now:
+                was_goal_reached = carrot.goal_reached
+                occ = maze_map.occupancy_grid if maze_map is not None else None
+                active_wp = carrot.update(fx, fy, occupancy_grid=occ, board_width_mm=cfg.board.width_mm)
+                now_goal_reached = carrot.goal_reached
+            else:
+                was_goal_reached = wp_mgr.goal_reached
+                active_wp = wp_mgr.update(fx, fy)
+                now_goal_reached = wp_mgr.goal_reached
+            if (not was_goal_reached) and now_goal_reached and (not is_open_plate):
+                _solver_toast("GOAL REACHED — holding with PID", "green", 3.5)
+                print(f"[INFO] GOAL REACHED at ({fx:.1f}, {fy:.1f}) mm — holding goal with PID.")
+            if active_wp is not None:
                 out = pid.update(active_wp, (fx, fy), (vx, vy), dt_s)
                 roll_cmd, pitch_cmd = out.roll_deg, out.pitch_deg
         elif (not det.found) and control_active:
@@ -943,7 +1033,7 @@ def main() -> None:
             if cfg.actuator.use_seq_ack:
                 seq_counter += 1
                 seq = seq_counter
-            if (not control_active) or failsafe or (wp_mgr.goal_reached and not is_open_plate):
+            if (not control_active) or failsafe:
                 nr, np_ = pid.neutral_tilt()
                 actuator.send_tilt(nr, np_, seq=seq)
             else:
@@ -996,7 +1086,7 @@ def main() -> None:
                 "y_filt_mm": round(fy, 2),
                 "vx_mm_s": round(vx, 2),
                 "vy_mm_s": round(vy, 2),
-                "wp_idx": wp_mgr.idx,
+                "wp_idx": int(round(carrot.progress_pct)) if use_carrot_now else wp_mgr.idx,
                 "wp_x_mm": round(active_wp[0], 2) if active_wp else -1.0,
                 "wp_y_mm": round(active_wp[1], 2) if active_wp else -1.0,
                 "roll_cmd_deg": round(roll_cmd, 2),

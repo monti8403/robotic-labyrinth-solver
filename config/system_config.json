@@ -78,7 +78,7 @@
     "wall_mode": "adaptive",
     "manual_gray_thresh": 95,
     "adaptive_block_size": 31,
-    "adaptive_c": 24,
+    "adaptive_c": 30,
     "morph_close_px": 5,
     "ball_radius_mm": 10.05,
     "safety_margin_mm": 0.0,
@@ -102,10 +102,12 @@
   "planner": {
     "edt_weight": 3.0,
     "los_min_clearance_mm": 0.5,
-    "acceptance_radius_mm": 10.0,
+    "acceptance_radius_mm": 14.0,
+    "use_carrot": true,
+    "lookahead_mm": 32.0,
     "goal_xy_mm": [
-      180.0,
-      180.0
+      28.0,
+      26.0
     ]
   },
   "control": {
@@ -113,7 +115,7 @@
     "ki": 0.008,
     "kd": 0.025,
     "tilt_max_deg": 6.0,
-    "integral_limit": 200.0,
+    "integral_limit": 350.0,
     "integral_deadband_mm": 5.0,
     "invert_x": true,
     "invert_y": true,
@@ -121,8 +123,8 @@
     "roll_trim_deg": 1.18,
     "pitch_trim_deg": 0.63,
     "backlash_roll_deg": 3.0,
-    "backlash_pitch_deg": 3.1,
-    "backlash_hysteresis_deg": 0.2,
+    "backlash_pitch_deg": 3.0,
+    "backlash_hysteresis_deg": 0.5,
     "geofence_margin_mm": 18.0,
     "failsafe_timeout_ms": 500.0
   },
