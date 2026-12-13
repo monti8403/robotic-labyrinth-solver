@@ -4,6 +4,14 @@
 **Professor:** Dr. Ramón A. Suárez Fernández  
 **Repository Purpose:** Complete, reproducible software, calibration tools, firmware integration, real-time logging, and verified literature references for Delivery 3 (Final Defense & Evaluation).
 
+## Technical Progress Report & Latest Updates (Dec 13, 2026)
+
+- **Updated Technical Report (v2):** [`docs/Report_Labyrinth_Solver_v2.docx`](./docs/Report_Labyrinth_Solver_v2.docx)
+- **Key Recent Milestones (Dec 2–13):**
+  - **Simulation-Driven PID & Closed-Loop M3 Bench:** Integrated MATLAB/Simulink Step 5 **Option A** gains (`kp=0.025, ki=0.008, kd=0.025, integral_deadband_mm=5.0`), feedforward `BacklashCompensator` (`3.2°/2.8°`, `hyst=0.20°`), `BallJumpGate` (`25 mm`), and dropout-hold (`<= 500 ms`), achieving zero-drop 69.9 s centering (`-0.29 / -0.61 mm` mean error, `14.4 mm` median radial error) on the solid blue ball (`Ø 20.1 mm`, `4.35 g`, `ball_radius_mm=10.05`, $K_g \approx 122.3\text{ mm/s}^2/^\circ$).
+  - **Latency & UI Optimization:** `ThreadedCamera` + dark Tkinter dashboard (`src/ui_tk.py`) reduced PC frame-to-command latency to `4.84 ms` mean; optical (`63.4 ms`) and tilt-step (`109.0 ms` median) probes identified webcam-to-ESP32 feedback loop delay + `~3°` linkage play as the primary remaining stabilization bottleneck.
+  - **Structural & Metrology Upgrade:** Initiated stiffer black-top cardboard labyrinth + replacement/shimmed servo arms, supported by `tools/measure_backlash_phone.py` (phyphox accelerometer backlash/trim tool).
+
 ## Repository Structure
 
 ```text
@@ -11,10 +19,14 @@ Consegna Finale/
 ├── config/
 │   └── system_config.json        # All physical dimensions, HSV bounds, PID gains, serial settings
 ├── docs/
-│   ├── references_and_sota.md    # Verified academic citations & State-of-the-Art comparison
-│   └── test_log.md               # Chronological bench test diary (for Actas & Delivery 3)
+│   ├── Report_Labyrinth_Solver_v2.docx  # Latest Technical Progress Report (v2, Dec 13, 2026)
+│   ├── references_and_sota.md           # Verified academic citations & State-of-the-Art comparison
+│   ├── test_log.md                      # Chronological bench test diary (Sessions 1–5, Actas & Delivery 3)
+│   ├── handoff_enrico_20261207.md       # Dec 7 real bench dataset handoff for MATLAB PID sizing
+│   └── bench_data/                      # Archived step-latency, stiction-ramp & closed-loop M3 CSVs
 ├── firmware/
-│   └── enrico_esp32_e0r0/        # ESP32 Arduino firmware (closed-form IK, ramp, watchdog, ACK latency) + Cursori GUI
+│   ├── enrico_esp32_e0r0/               # Baseline ESP32 Arduino firmware + diagnostics
+│   └── enrico_esp32_e0r2/               # Production non-blocking ESP-IDF LEDC firmware + Cursori GUI
 ├── logs/                         # Experimental CSV timing & trajectory logs (generated at runtime)
 ├── src/
 │   ├── config.py                 # Dataclasses + JSON config persistence
