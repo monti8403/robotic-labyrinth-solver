@@ -1095,6 +1095,8 @@ def main() -> None:
             if (not was_goal_reached) and now_goal_reached and (not is_open_plate):
                 _solver_toast("GOAL REACHED — holding with PID", "green", 3.5)
                 print(f"[INFO] GOAL REACHED at ({fx:.1f}, {fy:.1f}) mm — holding goal with PID.")
+            elif was_goal_reached and not now_goal_reached and use_carrot_now:
+                _solver_toast("GOAL LOST — tracking path", "amber", 2.5)
             if active_wp is not None:
                 path_tan = carrot.tangent_at(carrot.progress_s) if use_carrot_now else None
                 rem_mm = carrot.remaining_length_mm if use_carrot_now else None

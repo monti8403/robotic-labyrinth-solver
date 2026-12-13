@@ -881,7 +881,7 @@ def test_path_frame_control() -> None:
     1) On a straight corridor, |e_cross| = 3 mm (<= 4 mm) gives u_cross == 0.
     2) Away from the goal, v_along = 30 mm/s with e_along = 10 mm gives u_along >= 0 (no premature braking).
     3) Inside goal_brake_zone_mm (remaining <= 35 mm), controller can output negative u_along to brake.
-    4) After >= 1 s standstill (|v| < 5 mm/s), along integral resets to 0 in one step on first frame with v_along > 15 mm/s.
+    4) Breakaway requires forward speed and displacement, even on a velocity-error sign flip.
     """
     cfg = SystemConfig()
     cfg.control.controller_mode = "cascade_vel"
@@ -958,7 +958,7 @@ def test_path_frame_control() -> None:
     )
     assert out3.u_along_deg < -0.1, f"Expected negative braking u_along inside goal brake zone, got {out3.u_along_deg}"
 
-    # 4) After >= 1.0 s standstill (|v| < 5 mm/s), along integral resets to 0 in ONE step on first frame with v_along > 15 mm/s
+    # 4) A one-frame velocity spike must not release the stored stall effort.
     pid.reset()
     for _ in range(25):  # 1.25 s standstill
         pid.update(
@@ -973,19 +973,68 @@ def test_path_frame_control() -> None:
         )
     int_before = pid._vel_int_along
     assert int_before > 30.0, f"Expected positive stall integral before breakaway, got {int_before}"
-    # Single frame at v_along = 20 mm/s (v_ref_along = 40 -> ev_along = +20, so single-step integral contribution is only 20*0.05 = 1.0)
-    pid.update(
-        target_xy_mm=(132.0, 50.0),
-        pos_xy_mm=(100.0, 50.0),
-        vel_xy_mm_s=(20.0, 0.0),
-        dt_s=0.05,
-        path_tangent=(1.0, 0.0),
-        remaining_path_mm=100.0,
-        straight_corridor=True,
-        has_path_los=True,
-    )
+    for pos, speed in [((101.0, 50.0), 55.0), ((100.0, 55.0), 25.0), ((104.0, 50.0), 20.0)]:
+        pid.update((132.0, 50.0), pos, (speed, 0.0), 0.05, (1.0, 0.0), 100.0, True)
+        assert pid._vel_int_along > 0.9 * int_before, "False breakaway reset or bleed"
+    pid.update((132.0, 50.0), (104.0, 50.0), (21.0, 0.0), 0.05, (1.0, 0.0), 100.0, True)
     assert pid._vel_int_along <= 2.0, f"Expected 1-step integral reset at breakaway: {int_before} -> {pid._vel_int_along}"
     print("[PASS] Path-frame control (tangent, straight cross-deadband, v_min floor, goal brake, 1-step reset) verified")
+
+
+def test_path_rebound() -> None:
+    cfg = SystemConfig().control
+    cfg.controller_mode = "cascade_vel"
+    cfg.path_frame_control = True
+    cfg.kp, cfg.ki, cfg.kd = 0.015, 0.006, 0.012
+    cfg.cascade_v_max_mm_s = 42.0
+    cfg.rolling_ff_deg = 0.4
+    pid = DecoupledDualPID(cfg)
+
+    def step(vy, dt=0.05, remaining=100.0, straight=True):
+        return pid.update((60, 82), (50, 50), (0, vy), dt, (0, 1), remaining, straight)
+
+    for straight in (True, False):
+        pid.reset()
+        assert step(125, straight=straight).u_along_deg == 0.0
+        assert step(-110).u_along_deg > 0.0
+        step(-13)
+        rebound = step(38)
+        assert rebound.u_along_deg == 0.0 and rebound.u_cross_deg != 0.0
+        assert step(10, 0.10).u_along_deg == 0.0
+        assert step(10, 0.06).u_along_deg == 0.0
+        assert step(10, 0.04).u_along_deg > 0.0
+    step(-141)
+    step(38)
+    assert step(125, remaining=20).u_along_deg < 0.0
+    assert step(10).u_along_deg > 0.0
+    step(-141)
+    step(38)
+    pid.reset()
+    assert step(10).u_along_deg > 0.0
+    print("[PASS] No reverse drive, timed rebound coast, lateral correction, goal brake and reset")
+
+
+def test_goal_recovery() -> None:
+    ct = CarrotTracker(acceptance_radius_mm=14.0)
+    grid = np.zeros((100, 100), dtype=np.uint8)
+    for path in ([(100., 100.)], [(float(x), 100.) for x in range(10, 101, 2)]):
+        ct.set_path(path)
+        ct.update(100, 100)
+        ct.update(65, 100)
+        assert ct.goal_reached
+        ct.update(64, 100)
+        assert not ct.goal_reached
+        ct.update(80, 100)
+        assert not ct.goal_reached
+        ct.update(90, 100)
+        assert ct.goal_reached
+        grid[45, :] = 1
+        ct.update(100, 80, grid, 200)
+        assert not ct.goal_reached and not ct.has_path_los
+        grid.fill(0)
+        ct.update(100, 100, grid, 200)
+        assert ct.goal_reached and ct.has_path_los
+    print("[PASS] Goal hold hysteresis, blocked LOS and reacquisition")
 
 
 if __name__ == "__main__":
@@ -1009,4 +1058,6 @@ if __name__ == "__main__":
     test_smooth_ramp_pid_and_cascade_velocity()
     test_logger_self_describing_metadata()
     test_path_frame_control()
+    test_path_rebound()
+    test_goal_recovery()
     print("\nALL UNIT TESTS PASSED.")

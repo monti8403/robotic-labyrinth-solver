@@ -201,10 +201,7 @@ class DecoupledDualPID:
         self._vel_int_y = 0.0
         self._prev_ev_x = 0.0
         self._prev_ev_y = 0.0
-        self._vel_int_along = 0.0
-        self._prev_ev_along = 0.0
-        self._vel_int_cross = 0.0
-        self._prev_ev_cross = 0.0
+        self._reset_path_frame()
         self._still_time_s = 0.0
         self._was_stalled = False
         self.backlash_roll = BacklashCompensator(cfg.backlash_roll_deg, cfg.backlash_hysteresis_deg, cfg.backlash_ramp_deg)
@@ -213,6 +210,16 @@ class DecoupledDualPID:
         self.backlash_roll.reset(cfg.roll_trim_deg)
         self.backlash_pitch.reset(cfg.pitch_trim_deg)
 
+    def _reset_path_frame(self) -> None:
+        self._vel_int_along = 0.0
+        self._prev_ev_along = 0.0
+        self._vel_int_cross = 0.0
+        self._prev_ev_cross = 0.0
+        self._path_still_s = 0.0
+        self._stall_pos: Optional[Tuple[float, float]] = None
+        self._prev_path_velocity = (0.0, 0.0)
+        self._coast_s = 0.0
+
     def reset(self, reset_backlash: bool = True) -> None:
         self.pid_x.reset()
         self.pid_y.reset()
@@ -220,10 +227,7 @@ class DecoupledDualPID:
         self._vel_int_y = 0.0
         self._prev_ev_x = 0.0
         self._prev_ev_y = 0.0
-        self._vel_int_along = 0.0
-        self._prev_ev_along = 0.0
-        self._vel_int_cross = 0.0
-        self._prev_ev_cross = 0.0
+        self._reset_path_frame()
         self._still_time_s = 0.0
         self._was_stalled = False
         if reset_backlash:
@@ -359,12 +363,13 @@ class DecoupledDualPID:
         dt_s: float,
         tangent: Tuple[float, float],
         straight_corridor: bool,
+        pos_xy_mm: Tuple[float, float],
     ) -> Tuple[float, float, float, float]:
         """Path-frame velocity cascade (Enrico follow-up 2):
-        - Keeps ball moving along tangent t_hat with speed floor v_min_mm_s (u_along >= 0 unless v_along > v_max)
+        - Reduces forward drive to zero at overspeed and coasts briefly after a rebound.
         - Uses rolling_ff_deg instead of standstill kick (stiction_ff=0)
         - Silences transverse axis inside ±cross_deadband_mm on straight corridors
-        - Resets along-path integral in one step on first frame with v_along > 15 mm/s after >= 1 s standstill.
+        - Releases stall integral only after confirmed forward motion.
         Returns (ux, uy, u_along, u_cross).
         """
         t_norm = math.hypot(tangent[0], tangent[1])
@@ -388,35 +393,43 @@ class DecoupledDualPID:
         db = max(0.0, float(self.cfg.integral_deadband_mm))
 
         # 1) Always-on standstill detector & 1-step integral release on breakaway
-        v_speed = math.hypot(vx, vy)
-        if v_speed < 5.0:
-            self._still_time_s += max(0.0, dt_s)
-            if self._still_time_s >= 1.0:
-                self._was_stalled = True
+        if math.hypot(vx, vy) < 5.0:
+            self._path_still_s += max(0.0, dt_s)
+            if self._path_still_s >= 1.0:
+                self._stall_pos = pos_xy_mm
         else:
-            self._still_time_s = 0.0
-        if self._was_stalled and v_along > 15.0:
-            self._vel_int_along = 0.0
-            self._was_stalled = False
+            self._path_still_s = 0.0
+        if self._stall_pos is not None and v_along > 20.0:
+            dx, dy = pos_xy_mm[0] - self._stall_pos[0], pos_xy_mm[1] - self._stall_pos[1]
+            if dx * tx + dy * ty >= 4.0:
+                self._vel_int_along = 0.0
+                self._stall_pos = None
 
-        # 2) Along-path control: speed floor v_min, rolling_ff on straights only,
-        #    no reverse braking below v_max on straights (gentle corner braking above 0.7*v_max approaching turns)
+        # Compare both samples on the same tangent so a corner alone cannot trigger a rebound.
+        prev_along = self._prev_path_velocity[0] * tx + self._prev_path_velocity[1] * ty
+        self._prev_path_velocity = (vx, vy)
+        self._coast_s = max(0.0, self._coast_s - max(0.0, dt_s))
+        if 0.0 < dt_s <= 0.10 and prev_along < 0.0 < v_along and v_along - prev_along >= 40.0:
+            self._coast_s = 0.18
+
+        # 2) Keep steering during the coast. The separate 2D goal controller can still brake.
         eff_rolling_ff = rolling_ff if straight_corridor else 0.0
-        v_brake_thresh = v_max if straight_corridor else (0.7 * v_max)
         v_ref_cap = v_max if straight_corridor else max(v_min, 0.7 * v_max)
         v_ref_along = max(v_min, min(v_ref_cap, k_pos * e_along))
         ev_along = v_ref_along - v_along
-        if (self._prev_ev_along * ev_along) < 0.0 and abs(ev_along) > 5.0:
+        if self._stall_pos is None and (self._prev_ev_along * ev_along) < 0.0 and abs(ev_along) > 5.0:
             self._vel_int_along *= 0.25
         self._prev_ev_along = ev_along
 
         ev_int = ev_along if (abs(e_along) >= db or v_along < v_min) else 0.0
         proposed = max(-int_lim, min(int_lim, self._vel_int_along + ev_int * dt_s))
         u_unsat = eff_rolling_ff + k_vel * ev_along + k_ivel * proposed
-        lo_lim = -lim if v_along > v_brake_thresh else 0.0
-        if lo_lim <= u_unsat <= lim or (u_unsat > lim and ev_along < 0.0) or (u_unsat < lo_lim and ev_along > 0.0):
-            self._vel_int_along = proposed
-        u_along = max(lo_lim, min(lim, eff_rolling_ff + k_vel * ev_along + k_ivel * self._vel_int_along))
+        if self._coast_s > 0.0:
+            u_along = 0.0
+        else:
+            if 0.0 <= u_unsat <= lim or (u_unsat > lim and ev_along < 0.0) or (u_unsat < 0.0 and ev_along > 0.0):
+                self._vel_int_along = proposed
+            u_along = max(0.0, min(lim, eff_rolling_ff + k_vel * ev_along + k_ivel * self._vel_int_along))
 
         # 3) Cross-path control: quiet inside ±cross_deadband_mm on straight corridors, full 2-D at corners
         if straight_corridor:
@@ -471,13 +484,12 @@ class DecoupledDualPID:
         )
         if use_pf:
             ux, uy, u_along, u_cross = self._update_cascade_path_frame(
-                ex, ey, vel_xy_mm_s[0], vel_xy_mm_s[1], dt_s, path_tangent, straight_corridor  # type: ignore[arg-type]
+                ex, ey, vel_xy_mm_s[0], vel_xy_mm_s[1], dt_s, path_tangent, straight_corridor, pos_xy_mm  # type: ignore[arg-type]
             )
             self._vel_int_x = 0.0
             self._vel_int_y = 0.0
         elif mode == "cascade_vel":
-            self._vel_int_along = 0.0
-            self._vel_int_cross = 0.0
+            self._reset_path_frame()
             ux, uy = self._update_cascade_vel(ex, ey, vel_xy_mm_s[0], vel_xy_mm_s[1], dt_s)
             if path_tangent is not None:
                 tn = math.hypot(path_tangent[0], path_tangent[1])
@@ -702,11 +714,19 @@ class CarrotTracker:
     ) -> Optional[Tuple[float, float]]:
         if not self.path_mm:
             return None
+        gx, gy = self.path_mm[-1]
+        goal_dist = math.hypot(gx - x_mm, gy - y_mm)
+        check_los = occupancy_grid is not None and board_width_mm > 0.0
+        hold_radius = 35.0 if self.goal_reached else min(35.0, self.acceptance_radius_mm)
+        goal_visible = (not check_los) or (
+            (goal_dist <= hold_radius or len(self.path_mm) == 1)
+            and self._has_free_los_mm(x_mm, y_mm, gx, gy, occupancy_grid, board_width_mm)
+        )
         if len(self.path_mm) == 1:
-            gx, gy = self.path_mm[0]
-            self.cross_track_err_mm = math.hypot(gx - x_mm, gy - y_mm)
-            if self.cross_track_err_mm <= self.acceptance_radius_mm:
-                self.goal_reached = True
+            self._initialized = True
+            self.cross_track_err_mm = goal_dist
+            self.has_path_los = goal_visible
+            self.goal_reached = goal_visible and goal_dist <= hold_radius
             self._active_target = (gx, gy)
             return self._active_target
 
@@ -721,7 +741,6 @@ class CarrotTracker:
         best_vis_s = self.progress_s
         best_any_dist = float("inf")
         best_any_s = self.progress_s
-        check_los = occupancy_grid is not None and board_width_mm > 0.0
         for i in range(len(self.path_mm) - 1):
             seg_s0 = self.cum_s[i]
             seg_s1 = self.cum_s[i + 1]
@@ -762,13 +781,7 @@ class CarrotTracker:
                 best_any_dist if math.isfinite(best_any_dist) else 0.0
             )
 
-        gx, gy = self.path_mm[-1]
-        if (
-            self.has_path_los
-            and math.hypot(gx - x_mm, gy - y_mm) <= self.acceptance_radius_mm
-            and ((not check_los) or self._has_free_los_mm(x_mm, y_mm, gx, gy, occupancy_grid, board_width_mm))
-        ):
-            self.goal_reached = True
+        self.goal_reached = self.has_path_los and goal_visible and goal_dist <= hold_radius
 
         s_target = self.total_length_mm if self.goal_reached else min(self.total_length_mm, self.progress_s + self.lookahead_mm)
         target = self._sample_at_s(s_target)

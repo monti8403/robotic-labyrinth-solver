@@ -290,3 +290,15 @@ Merged `origin/docs/2026-12-13-vision-maze-review` (`c40e33a`, `docs/review_foll
 | roll / down (`-3°`) | 8 | 2 | 133.0 | 137.1 | 28.4 | 180.1 | 189.9 | `logs/step_latency_20261207_163813.csv` |
 | pitch / up (`+3°`) | 9 | 1 | 82.2 | 130.3 | 115.1 | 311.7 | 431.6 | `logs/step_latency_20261207_163813.csv` |
 | pitch / down (`-3°`) | 10 | 0 | 99.9 | 107.9 | 43.8 | 176.8 | 213.5 | `logs/step_latency_20261207_163813.csv` |
+
+### Path-frame recovery on COM3
+
+13 December 2026, Enrico Ganora, `fix/path-frame-rebound` from `84c3ca7`. ESP32 e0r2, camera 1, new local homography, unchanged Path-Frame v2 gains. The [CSV through the first stop](bench_data/closedloop_enrico_20261213_193118_first_stop.csv) preserves the original rows. Active writes span 98.9849–203.7850 s. The next logged frame at 205.049 s is disarmed. All 2,144 active frames tracked the ball, with zero failsafe flags and zero commands at ±6°. Times below start at the first logged frame for each requested goal.
+
+| Requested goal (mm) | Start (s) | Observed outcome |
+|---|---:|---|
+| (179.52, 41.36) | 98.9849 | Blocked for 14.2 s until the target changed. The [wall map](bench_data/m4_193118_walls.png) misses the left end of the horizontal wall just above the [blue ball](bench_data/m4_193118_ball.png). The exported camera frame and cached mask may come from different frames. |
+| (194.04, 183.92) | 113.2099 | Reached after 23.47 s. Path LOS lost at 136.841 s, replanned at 138.106 s, reached again after 24.99 s. |
+| (66.88, 51.04) | 144.3129 | Reached after 27.97 s. Hold released at 194.778 s with LOS still clear, after drifting beyond 35 mm. Reacquired at 195.913 s. |
+
+Enrico confirmed both completed legs ran without touching the ball or board. These are two distinct arrivals. Repeat entries after recovery count once per leg. Check the wall mask with the ball clear of the walls before arming. Investigate integral buildup during prolonged goal hold. There was no matched baseline comparison. In the previous 182041 log at 449.2999 s, both logged velocities were zero at the command drop, so the jitter explanation remains unconfirmed.
