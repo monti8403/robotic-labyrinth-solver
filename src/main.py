@@ -212,6 +212,7 @@ def main() -> None:
     open_plate_var = tk.BooleanVar(value=args.open_plate)
     dyn_h_var = tk.BooleanVar(value=cfg.board.dynamic_homography)
     carrot_var = tk.BooleanVar(value=cfg.planner.use_carrot)
+    path_frame_var = tk.BooleanVar(value=cfg.control.path_frame_control)
     edt_var = tk.BooleanVar(value=False)
     gf_var = tk.BooleanVar(value=geofence_mm > 0.0)
 
@@ -622,8 +623,27 @@ def main() -> None:
         _solver_toast("TRACKER: CARROT (dense A*)" if cfg.planner.use_carrot else "TRACKER: WAYPOINTS", "accent", 2.5)
         print(f"[INFO] Path tracker switched to {'CARROT (L=' + str(cfg.planner.lookahead_mm) + ' mm)' if cfg.planner.use_carrot else 'WAYPOINTS'}.")
 
+    def toggle_path_frame() -> None:
+        cfg.control.path_frame_control = bool(path_frame_var.get())
+        pid.sync_from_config()
+        pid.reset(reset_backlash=False)
+        mark_dirty()
+        _solver_toast(
+            f"PATH-FRAME ON (v_min={cfg.control.v_min_mm_s:.0f}, RollFF={cfg.control.rolling_ff_deg:.1f}°)"
+            if cfg.control.path_frame_control
+            else "PATH-FRAME OFF (2D x/y cascade)",
+            "accent",
+            2.5,
+        )
+        print(
+            f"[INFO] Path-frame control -> {cfg.control.path_frame_control} "
+            f"(v_min={cfg.control.v_min_mm_s:.0f} mm/s, rolling_ff={cfg.control.rolling_ff_deg:.1f} deg, "
+            f"cross_db={cfg.control.cross_deadband_mm:.1f} mm, brake_zone={cfg.control.goal_brake_zone_mm:.0f} mm)."
+        )
+
     make_checkbutton(ctrl_card.body, "Dynamic H(t) per-frame tracking", dyn_h_var, toggle_dyn_h).pack(fill=tk.X)
     make_checkbutton(ctrl_card.body, "Carrot Pure Pursuit (dense A*)", carrot_var, toggle_carrot).pack(fill=tk.X)
+    make_checkbutton(ctrl_card.body, "Path-Frame Control (v_min + quiet cross)", path_frame_var, toggle_path_frame).pack(fill=tk.X)
     make_checkbutton(ctrl_card.body, "Open-Plate Mode (M3, ignore walls)", open_plate_var, toggle_open_plate).pack(fill=tk.X)
     make_checkbutton(ctrl_card.body, "Show EDT Clearance Heatmap (e)", edt_var, mark_dirty).pack(fill=tk.X)
     make_checkbutton(ctrl_card.body, "Enable Border Geofence (g)", gf_var, toggle_geofence).pack(fill=tk.X)
@@ -678,12 +698,13 @@ def main() -> None:
     hyst_var = tk.StringVar(value=f"{cfg.control.backlash_hysteresis_deg:.2f}")
     ramp_var = tk.StringVar(value=f"{cfg.control.backlash_ramp_deg:.2f}")
     vmax_var = tk.StringVar(value=f"{cfg.control.cascade_v_max_mm_s:.0f}")
+    roll_ff_var = tk.StringVar(value=f"{cfg.control.rolling_ff_deg:.1f}")
     int_lim_var = tk.StringVar(value=f"{cfg.control.integral_limit:.0f}")
 
     for row_fields in (
         (("Accept[mm]", accept_var), ("Carrot L[mm]", lookahead_var), ("IntLim", int_lim_var)),
         (("BkR[°]", backlash_r_var), ("BkP[°]", backlash_p_var), ("BkHyst[°]", hyst_var)),
-        (("BkRamp[°]", ramp_var), ("Vmax[mm/s]", vmax_var)),
+        (("BkRamp[°]", ramp_var), ("Vmax[mm/s]", vmax_var), ("RollFF[°]", roll_ff_var)),
     ):
         er = tk.Frame(tune_card.body, bg=THEME["card"])
         er.pack(fill=tk.X, pady=(2, 3))
@@ -711,6 +732,7 @@ def main() -> None:
             hyst = max(0.05, float(hyst_var.get().strip()))
             ramp = max(0.0, float(ramp_var.get().strip()))
             vmax = max(10.0, float(vmax_var.get().strip()))
+            rff = max(0.0, float(roll_ff_var.get().strip()))
             ilim = max(0.0, float(int_lim_var.get().strip()))
         except ValueError:
             _solver_toast("INVALID NUMBER", "red", 2.5)
@@ -722,6 +744,7 @@ def main() -> None:
         cfg.control.backlash_hysteresis_deg = round(hyst, 2)
         cfg.control.backlash_ramp_deg = round(ramp, 2)
         cfg.control.cascade_v_max_mm_s = round(vmax, 1)
+        cfg.control.rolling_ff_deg = round(rff, 2)
         cfg.control.integral_limit = round(ilim, 1)
         wp_mgr.acceptance_radius_mm = cfg.planner.acceptance_radius_mm
         carrot.acceptance_radius_mm = cfg.planner.acceptance_radius_mm
@@ -734,12 +757,14 @@ def main() -> None:
         hyst_var.set(f"{cfg.control.backlash_hysteresis_deg:.2f}")
         ramp_var.set(f"{cfg.control.backlash_ramp_deg:.2f}")
         vmax_var.set(f"{cfg.control.cascade_v_max_mm_s:.0f}")
+        roll_ff_var.set(f"{cfg.control.rolling_ff_deg:.1f}")
         int_lim_var.set(f"{cfg.control.integral_limit:.0f}")
         mark_dirty()
-        _solver_toast(f"APPLIED ({cfg.control.controller_mode} Rmp={ramp:.1f} V={vmax:.0f})", "green", 3.0)
+        _solver_toast(f"APPLIED ({cfg.control.controller_mode} Rmp={ramp:.1f} V={vmax:.0f} RFF={rff:.1f})", "green", 3.0)
         print(
-            f"[INFO] Applied live tuning ({cfg.control.controller_mode}): accept={acc:.1f} mm, lookahead={look:.1f} mm, "
-            f"backlash=({bkr:.2f}, {bkp:.2f}) deg, hyst={hyst:.2f}, ramp={ramp:.2f}, v_max={vmax:.0f}, int_lim={ilim:.0f}."
+            f"[INFO] Applied live tuning ({cfg.control.controller_mode}, path_frame={cfg.control.path_frame_control}): "
+            f"accept={acc:.1f} mm, lookahead={look:.1f} mm, backlash=({bkr:.2f}, {bkp:.2f}) deg, "
+            f"hyst={hyst:.2f}, ramp={ramp:.2f}, v_max={vmax:.0f}, roll_ff={rff:.2f}, int_lim={ilim:.0f}."
         )
 
     make_button(tune_card.body, "Apply Live Tuning", apply_bench_tuning, bg=THEME["card_hover"]).pack(fill=tk.X)
@@ -1037,6 +1062,7 @@ def main() -> None:
         failsafe = 0
         geofence_tripped = False
         roll_cmd, pitch_cmd = pid.neutral_tilt()
+        u_along_deg, u_cross_deg = 0.0, 0.0
         active_wp = carrot.active_target if use_carrot_now else wp_mgr.active_waypoint
         lost_ms = (t4 - last_ball_seen_t) * 1000.0
         active_margin = geofence_mm if gf_var.get() else 0.0
@@ -1070,8 +1096,22 @@ def main() -> None:
                 _solver_toast("GOAL REACHED — holding with PID", "green", 3.5)
                 print(f"[INFO] GOAL REACHED at ({fx:.1f}, {fy:.1f}) mm — holding goal with PID.")
             if active_wp is not None:
-                out = pid.update(active_wp, (fx, fy), (vx, vy), dt_s)
+                path_tan = carrot.tangent_at(carrot.progress_s) if use_carrot_now else None
+                rem_mm = carrot.remaining_length_mm if use_carrot_now else None
+                straight_ok = carrot.is_straight_ahead(20.0) if use_carrot_now else False
+                los_ok = carrot.has_path_los if use_carrot_now else (not wall_blocked)
+                out = pid.update(
+                    active_wp,
+                    (fx, fy),
+                    (vx, vy),
+                    dt_s,
+                    path_tangent=path_tan,
+                    remaining_path_mm=rem_mm,
+                    straight_corridor=straight_ok,
+                    has_path_los=los_ok,
+                )
                 roll_cmd, pitch_cmd = out.roll_deg, out.pitch_deg
+                u_along_deg, u_cross_deg = out.u_along_deg, out.u_cross_deg
         elif (not det.found) and control_active:
             # Hold last braking/tilt command across brief (<failsafe_timeout_ms) blur dropouts
             roll_cmd, pitch_cmd = last_roll_cmd, last_pitch_cmd
@@ -1164,9 +1204,13 @@ def main() -> None:
                 "goal_y_mm": round(goal_mm[1], 2) if goal_mm is not None else -1.0,
                 "roll_trim_deg": round(cfg.control.roll_trim_deg, 3),
                 "pitch_trim_deg": round(cfg.control.pitch_trim_deg, 3),
-                "stiction_ff_deg": round(cfg.control.stiction_ff_deg, 3)
-                if cfg.control.controller_mode == "cascade_vel"
-                else 0.0,
+                "stiction_ff_deg": 0.0
+                if cfg.control.path_frame_control
+                else (round(cfg.control.stiction_ff_deg, 3) if cfg.control.controller_mode == "cascade_vel" else 0.0),
+                "path_frame_control": int(cfg.control.path_frame_control and use_carrot_now and cfg.control.controller_mode == "cascade_vel"),
+                "rolling_ff_deg": round(cfg.control.rolling_ff_deg, 3) if cfg.control.path_frame_control else 0.0,
+                "u_along": round(u_along_deg, 3),
+                "u_cross": round(u_cross_deg, 3),
             }
         )
 

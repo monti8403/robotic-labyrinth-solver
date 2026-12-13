@@ -25,6 +25,8 @@ class ControlOutput:
     uy_deg: float
     ex_mm: float
     ey_mm: float
+    u_along_deg: float = 0.0
+    u_cross_deg: float = 0.0
 
 
 class SingleAxisPID:
@@ -199,6 +201,12 @@ class DecoupledDualPID:
         self._vel_int_y = 0.0
         self._prev_ev_x = 0.0
         self._prev_ev_y = 0.0
+        self._vel_int_along = 0.0
+        self._prev_ev_along = 0.0
+        self._vel_int_cross = 0.0
+        self._prev_ev_cross = 0.0
+        self._still_time_s = 0.0
+        self._was_stalled = False
         self.backlash_roll = BacklashCompensator(cfg.backlash_roll_deg, cfg.backlash_hysteresis_deg, cfg.backlash_ramp_deg)
         self.backlash_pitch = BacklashCompensator(cfg.backlash_pitch_deg, cfg.backlash_hysteresis_deg, cfg.backlash_ramp_deg)
         self.sync_from_config()
@@ -212,6 +220,12 @@ class DecoupledDualPID:
         self._vel_int_y = 0.0
         self._prev_ev_x = 0.0
         self._prev_ev_y = 0.0
+        self._vel_int_along = 0.0
+        self._prev_ev_along = 0.0
+        self._vel_int_cross = 0.0
+        self._prev_ev_cross = 0.0
+        self._still_time_s = 0.0
+        self._was_stalled = False
         if reset_backlash:
             self.backlash_roll.reset(self.cfg.roll_trim_deg)
             self.backlash_pitch.reset(self.cfg.pitch_trim_deg)
@@ -254,9 +268,12 @@ class DecoupledDualPID:
         k_vel = max(1e-4, self.cfg.kd)
         k_ivel = max(0.0, self.cfg.ki)
         v_max = max(10.0, float(self.cfg.cascade_v_max_mm_s))
-        stiction_ff = max(0.0, float(getattr(self.cfg, "stiction_ff_deg", 0.0)))
+        pf_on = bool(getattr(self.cfg, "path_frame_control", False))
+        # Honor Enrico spec: stiction_ff = 0 when path_frame_control is active (incl. goal brake zone!)
+        stiction_ff = 0.0 if pf_on else max(0.0, float(getattr(self.cfg, "stiction_ff_deg", 0.0)))
         lim = abs(self.cfg.tilt_max_deg)
-        int_lim = abs(self.cfg.integral_limit)
+        # Keep goal-brake / 2D fallback integral calm (<= 350) when path_frame uses high IntLim for stalls
+        int_lim = min(abs(self.cfg.integral_limit), 350.0) if pf_on else abs(self.cfg.integral_limit)
         db = max(0.0, float(self.cfg.integral_deadband_mm))
 
         vx_ref = k_pos * ex
@@ -312,6 +329,19 @@ class DecoupledDualPID:
             u = max(-lim, min(lim, k_vel * ev + k_ivel * v_int + u_ff))
             return u, ev, v_int
 
+        # Always-on 1-step integral reset at breakaway after >= 1.0 s standstill
+        v_speed_now = math.hypot(vx, vy)
+        if v_speed_now < 5.0:
+            self._still_time_s += max(0.0, dt_s)
+            if self._still_time_s >= 1.0:
+                self._was_stalled = True
+        else:
+            self._still_time_s = 0.0
+            if self._was_stalled and v_speed_now > 15.0 and (vx * ex + vy * ey) > 0.0:
+                self._vel_int_x = 0.0
+                self._vel_int_y = 0.0
+                self._was_stalled = False
+
         ux, self._prev_ev_x, self._vel_int_x = _inner_pi(
             ex, vx_ref, vx, vx_ref - vx, self._prev_ev_x, self._vel_int_x, ux_ff
         )
@@ -320,20 +350,152 @@ class DecoupledDualPID:
         )
         return ux, uy
 
+    def _update_cascade_path_frame(
+        self,
+        ex: float,
+        ey: float,
+        vx: float,
+        vy: float,
+        dt_s: float,
+        tangent: Tuple[float, float],
+        straight_corridor: bool,
+    ) -> Tuple[float, float, float, float]:
+        """Path-frame velocity cascade (Enrico follow-up 2):
+        - Keeps ball moving along tangent t_hat with speed floor v_min_mm_s (u_along >= 0 unless v_along > v_max)
+        - Uses rolling_ff_deg instead of standstill kick (stiction_ff=0)
+        - Silences transverse axis inside ±cross_deadband_mm on straight corridors
+        - Resets along-path integral in one step on first frame with v_along > 15 mm/s after >= 1 s standstill.
+        Returns (ux, uy, u_along, u_cross).
+        """
+        t_norm = math.hypot(tangent[0], tangent[1])
+        tx, ty = (tangent[0] / t_norm, tangent[1] / t_norm) if t_norm > 1e-9 else (1.0, 0.0)
+        nx, ny = -ty, tx
+
+        e_along = ex * tx + ey * ty
+        v_along = vx * tx + vy * ty
+        e_cross = ex * nx + ey * ny
+        v_cross = vx * nx + vy * ny
+
+        k_pos = (self.cfg.kp / self.cfg.kd) if self.cfg.kd > 1e-6 else 1.0
+        k_vel = max(1e-4, self.cfg.kd)
+        k_ivel = max(0.0, self.cfg.ki)
+        v_max = max(10.0, float(self.cfg.cascade_v_max_mm_s))
+        v_min = max(0.0, min(v_max, float(getattr(self.cfg, "v_min_mm_s", 20.0))))
+        rolling_ff = float(getattr(self.cfg, "rolling_ff_deg", 0.0))
+        cross_db = max(0.0, float(getattr(self.cfg, "cross_deadband_mm", 4.0)))
+        lim = abs(self.cfg.tilt_max_deg)
+        int_lim = abs(self.cfg.integral_limit)
+        db = max(0.0, float(self.cfg.integral_deadband_mm))
+
+        # 1) Always-on standstill detector & 1-step integral release on breakaway
+        v_speed = math.hypot(vx, vy)
+        if v_speed < 5.0:
+            self._still_time_s += max(0.0, dt_s)
+            if self._still_time_s >= 1.0:
+                self._was_stalled = True
+        else:
+            self._still_time_s = 0.0
+        if self._was_stalled and v_along > 15.0:
+            self._vel_int_along = 0.0
+            self._was_stalled = False
+
+        # 2) Along-path control: speed floor v_min, rolling_ff on straights only,
+        #    no reverse braking below v_max on straights (gentle corner braking above 0.7*v_max approaching turns)
+        eff_rolling_ff = rolling_ff if straight_corridor else 0.0
+        v_brake_thresh = v_max if straight_corridor else (0.7 * v_max)
+        v_ref_cap = v_max if straight_corridor else max(v_min, 0.7 * v_max)
+        v_ref_along = max(v_min, min(v_ref_cap, k_pos * e_along))
+        ev_along = v_ref_along - v_along
+        if (self._prev_ev_along * ev_along) < 0.0 and abs(ev_along) > 5.0:
+            self._vel_int_along *= 0.25
+        self._prev_ev_along = ev_along
+
+        ev_int = ev_along if (abs(e_along) >= db or v_along < v_min) else 0.0
+        proposed = max(-int_lim, min(int_lim, self._vel_int_along + ev_int * dt_s))
+        u_unsat = eff_rolling_ff + k_vel * ev_along + k_ivel * proposed
+        lo_lim = -lim if v_along > v_brake_thresh else 0.0
+        if lo_lim <= u_unsat <= lim or (u_unsat > lim and ev_along < 0.0) or (u_unsat < lo_lim and ev_along > 0.0):
+            self._vel_int_along = proposed
+        u_along = max(lo_lim, min(lim, eff_rolling_ff + k_vel * ev_along + k_ivel * self._vel_int_along))
+
+        # 3) Cross-path control: quiet inside ±cross_deadband_mm on straight corridors, full 2-D at corners
+        if straight_corridor:
+            self._vel_int_cross = 0.0
+            self._prev_ev_cross = 0.0
+            if abs(e_cross) <= cross_db:
+                u_cross = 0.0
+            else:
+                e_eff = e_cross - math.copysign(cross_db, e_cross)
+                u_cross = max(-lim, min(lim, 0.5 * self.cfg.kp * e_eff - 0.5 * self.cfg.kd * v_cross))
+        else:
+            v_ref_cross = max(-v_max, min(v_max, k_pos * e_cross))
+            ev_cross = v_ref_cross - v_cross
+            if (self._prev_ev_cross * ev_cross) < 0.0 and abs(ev_cross) > 5.0:
+                self._vel_int_cross *= 0.25
+            self._prev_ev_cross = ev_cross
+            ev_c_int = ev_cross if abs(e_cross) >= db else 0.0
+            prop_c = max(-int_lim, min(int_lim, self._vel_int_cross + ev_c_int * dt_s))
+            uc_unsat = k_vel * ev_cross + k_ivel * prop_c
+            if -lim <= uc_unsat <= lim or (uc_unsat > lim and ev_cross < 0.0) or (uc_unsat < -lim and ev_cross > 0.0):
+                self._vel_int_cross = prop_c
+            u_cross = max(-lim, min(lim, k_vel * ev_cross + k_ivel * self._vel_int_cross))
+
+        # 4) Rotate back to image frame (ux, uy)
+        ux = max(-lim, min(lim, u_along * tx + u_cross * nx))
+        uy = max(-lim, min(lim, u_along * ty + u_cross * ny))
+        return ux, uy, u_along, u_cross
+
     def update(
         self,
         target_xy_mm: Tuple[float, float],
         pos_xy_mm: Tuple[float, float],
         vel_xy_mm_s: Tuple[float, float],
         dt_s: float,
+        path_tangent: Optional[Tuple[float, float]] = None,
+        remaining_path_mm: Optional[float] = None,
+        straight_corridor: bool = False,
+        has_path_los: bool = True,
     ) -> ControlOutput:
         ex = target_xy_mm[0] - pos_xy_mm[0]
         ey = target_xy_mm[1] - pos_xy_mm[1]
-        if str(getattr(self.cfg, "controller_mode", "classic_pid")) == "cascade_vel":
+        mode = str(getattr(self.cfg, "controller_mode", "classic_pid"))
+        use_pf = (
+            mode == "cascade_vel"
+            and bool(getattr(self.cfg, "path_frame_control", False))
+            and path_tangent is not None
+            and has_path_los
+            and (
+                remaining_path_mm is None
+                or remaining_path_mm > float(getattr(self.cfg, "goal_brake_zone_mm", 35.0))
+            )
+        )
+        if use_pf:
+            ux, uy, u_along, u_cross = self._update_cascade_path_frame(
+                ex, ey, vel_xy_mm_s[0], vel_xy_mm_s[1], dt_s, path_tangent, straight_corridor  # type: ignore[arg-type]
+            )
+            self._vel_int_x = 0.0
+            self._vel_int_y = 0.0
+        elif mode == "cascade_vel":
+            self._vel_int_along = 0.0
+            self._vel_int_cross = 0.0
             ux, uy = self._update_cascade_vel(ex, ey, vel_xy_mm_s[0], vel_xy_mm_s[1], dt_s)
+            if path_tangent is not None:
+                tn = math.hypot(path_tangent[0], path_tangent[1])
+                tx, ty = (path_tangent[0] / tn, path_tangent[1] / tn) if tn > 1e-9 else (1.0, 0.0)
+                u_along = ux * tx + uy * ty
+                u_cross = ux * (-ty) + uy * tx
+            else:
+                u_along, u_cross = 0.0, 0.0
         else:
             ux = self.pid_x.update(ex, vel_xy_mm_s[0], dt_s)
             uy = self.pid_y.update(ey, vel_xy_mm_s[1], dt_s)
+            if path_tangent is not None:
+                tn = math.hypot(path_tangent[0], path_tangent[1])
+                tx, ty = (path_tangent[0] / tn, path_tangent[1] / tn) if tn > 1e-9 else (1.0, 0.0)
+                u_along = ux * tx + uy * ty
+                u_cross = ux * (-ty) + uy * tx
+            else:
+                u_along, u_cross = 0.0, 0.0
 
         roll_deg, pitch_deg = axes_to_tilt(ux, uy, self.cfg.invert_x, self.cfg.invert_y, self.cfg.swap_xy)
         roll_deg = self.backlash_roll.apply(roll_deg + self.cfg.roll_trim_deg)
@@ -349,6 +511,8 @@ class DecoupledDualPID:
             uy_deg=uy,
             ex_mm=ex,
             ey_mm=ey,
+            u_along_deg=u_along,
+            u_cross_deg=u_cross,
         )
 
 
@@ -448,6 +612,39 @@ class CarrotTracker:
         if self.total_length_mm <= 1e-6:
             return 100.0 if self.goal_reached else 0.0
         return max(0.0, min(100.0, 100.0 * self.progress_s / self.total_length_mm))
+
+    @property
+    def remaining_length_mm(self) -> float:
+        return max(0.0, self.total_length_mm - self.progress_s)
+
+    def tangent_at(self, s_mm: float, window_mm: float = 10.0) -> Optional[Tuple[float, float]]:
+        """Unit tangent of the dense path averaged over the next ~window_mm from s_mm."""
+        if len(self.path_mm) < 2 or self.total_length_mm <= 1e-6:
+            return None
+        w = max(1.0, float(window_mm))
+        s0 = max(0.0, min(self.total_length_mm, float(s_mm)))
+        s1 = min(self.total_length_mm, s0 + w)
+        if (s1 - s0) < 1e-3:
+            s0 = max(0.0, s1 - w)
+        p0 = self._sample_at_s(s0)
+        p1 = self._sample_at_s(s1)
+        dx = p1[0] - p0[0]
+        dy = p1[1] - p0[1]
+        norm = math.hypot(dx, dy)
+        if norm <= 1e-9:
+            return None
+        return (dx / norm, dy / norm)
+
+    def is_straight_ahead(self, max_angle_deg: float = 20.0) -> bool:
+        """True when path is straight (< max_angle_deg turn over lookahead_mm) with free LOS."""
+        if (not self.has_path_los) or (not self._initialized):
+            return False
+        t0 = self.tangent_at(self.progress_s)
+        t1 = self.tangent_at(min(self.total_length_mm, self.progress_s + self.lookahead_mm))
+        if t0 is None or t1 is None:
+            return False
+        dot = max(-1.0, min(1.0, t0[0] * t1[0] + t0[1] * t1[1]))
+        return math.degrees(math.acos(dot)) < float(max_angle_deg)
 
     def _sample_at_s(self, s_query: float) -> Tuple[float, float]:
         if len(self.path_mm) == 1 or s_query <= 0.0:

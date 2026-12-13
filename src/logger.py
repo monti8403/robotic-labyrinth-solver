@@ -69,6 +69,10 @@ CSV_COLUMNS = [
     "roll_trim_deg",
     "pitch_trim_deg",
     "stiction_ff_deg",
+    "path_frame_control",
+    "rolling_ff_deg",
+    "u_along",
+    "u_cross",
 ]
 
 

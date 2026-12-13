@@ -242,6 +242,32 @@ Merged `origin/docs/2026-12-13-vision-maze-review` (`b944182`, bringing in `docs
 
 ---
 
+## Session 8 — 2026-12-13 Late Evening (Enrico Follow-up 2 Path-Frame Control, Slow-Ramp vs Direct-Jump Servo Check, 5 V / 3 A PSU & Wall-Rebound Limit-Cycle Analysis)
+Merged `origin/docs/2026-12-13-vision-maze-review` (`c40e33a`, `docs/review_followup2_20261213_mdf.md` + `docs/review_20261213_travel_metrics.py`), implemented all 5 points of Enrico's **Path-Frame Control** behind a live toggle (`path_frame_control`, `v_min_mm_s`, `rolling_ff_deg`, `cross_deadband_mm`, `goal_brake_zone_mm`, plus `CarrotTracker.tangent_at`, `is_straight_ahead`, 1-step breakaway integral reset, CSV columns `path_frame_control, rolling_ff_deg, u_along, u_cross`, and 4 dedicated unit tests → **20/20 unit tests PASS**), and upgraded the servo rail supply from `5.5 V / 1.5 A` to **`5 V / 3 A`** (smartphone charger).
+
+- **Hardware Diagnostic — Slow Ramp (`0.02°/fr`) vs Direct 1-Frame Jump (`±3.5°` from trim, `COM7` + webcam optical marker shift, `5.5 V / 1.5 A` PSU):**
+  - Executed controlled 34 s preload-matched A/B bench check to verify whether MG945 servos stall under slow micro-steps (`0.02°/fr`):
+    - **`ROLL +3.5°`:** Slow ramp = `7.61 px` mean (`10.73 px` max) vs Direct jump = `8.51 px` mean (`13.64 px` max) → only **`−11%` (`~0.3–0.4°`)** lag.
+    - **`PITCH −3.5°`:** Slow ramp = `10.95 px` mean (`12.54 px` max) vs Direct jump = `11.90 px` mean (`14.64 px` max) → only **`−8%` (`~0.3°`)** lag.
+  - **Conclusion:** Servos & PSU do **not** freeze under slow ramps; the apparent plate freeze in `175732.csv` was caused purely by the `IntLim = 350` integral ceiling freezing `pitch_cmd` flat at `-3.45°` (`u_along = +2.58°` max with `stiction_ff = 0` & `rolling_ff = 0`).
+- **Path-Frame Control Bench Progression (Bare `220×220 mm` MDF, `roll_trim = +0.48°, pitch_trim = +0.63°`):**
+
+| Run / CSV (`docs/bench_data/`) | Setup & PSU | `review_20261213_csv_metrics.py` | Key Segment Metrics & Honest Observations |
+| :--- | :--- | :--- | :--- |
+| **PF v1 (ceiling-capped)** [`175732.csv`](./bench_data/closedloop_enrico_20261213_175732.csv) | `Path-Frame ON`, `IntLim=350`, `RollFF=0.0°`, `5.5 V / 1.5 A` | `191.5 s`, `0.03/s`, `0` sat, `10%`*, `4.1 s` max | Froze at `(64.4, 191.0)` (`21%`) for `~150 s` because `u_along` hit hard ceiling `+2.58°` (`pitch_cmd = -3.45°`). *Note:* `10%` stall metric is an artifact of `±0.3 mm` Dynamic-`H` jitter intermittently exceeding `5 mm/s` (`p90 = 5.7 mm/s`). |
+| **PF v1 (unlocked)** [`181150.csv`](./bench_data/closedloop_enrico_20261213_181150.csv) | `Path-Frame ON`, `IntLim=600`, `RollFF=0.8°`, `Vmax=45`, `5.5 V / 1.5 A` | `123.4 s`, `0.37/s`, `102` sat, **`3%` stalled**, **`3.4 s` max**, **`132 mm/s`** (`n=2`) | **Route 1 (`Bot→TL`): `GOAL REACHED` in `23.3 s` (`0` sat)**; `Brakes = 18.9%`, `Minor>major = 26.6%`. Visually too aggressive (`v_max = 258 mm/s`, `98` sat on tight U-pocket) and oscillated around goal due to `stiction_ff = 1.0°` leaking inside `goal_brake_zone_mm`. |
+| **PF v2 (working baseline)** [`182041.csv`](./bench_data/closedloop_enrico_20261213_182041.csv) | `Path-Frame v2` (zero `stiction_ff` in brake zone, `brake_zone=45 mm`, `RollFF=0.4°` straights only, `0.7·Vmax` corner brake, `IntLim=480`, `Vmax=42`), **`5 V / 3 A` PSU** | `526.0 s`, **`0.10/s`**, `351` sat *(349 in Seg 0)*, `47%`, `32.5 s`, `164 mm/s` (`n=19`) | **3× clean `GOAL REACHED` with dead-still hold & `0` sat:** Seg 1 `TL→UR` (`46.4 s`, `0.02/s`, `rms=0.23`, hold `8.9 mm / 0.7 mm/s`); Seg 3 `BR→BL` (`35.3 s`, `0.04/s`, `rms=0.25`, `v_max=129`, hold `0.6 mm/s`); Seg 4 `BL→Tight U-Pocket` (`37.6 s`, `0.09/s`, `rms=0.28`, `v_max=133`, hold `12.0 mm / 1.0 mm/s`). Seg 6–7 (`classic_pid` / `smooth_pid` at `(40, 75)`) stalled completely for `73 s` (`v_max = 17 mm/s`). |
+
+- **Root-Cause Diagnosis of Two Remaining Phenomena in `182041.csv` (For Next Session — Code Kept Untouched at Working PF v2):**
+  1. **Wall-Rebound + Delayed-Braking Limit Cycle (`Seg 2`, `t = 205.0–212.0 s`, exact `1.6 s` period):** Detailed frame-by-frame inspection of `t = 205.00..206.95 s` (`26` sharp wall rebounds in Seg 2) shows the exact mechanism observed live by the team:
+     - Ball hits the top wall at `y = 15.7 mm` (`vy = -141 mm/s`), rebounding `+Y` (the **desired** direction!) with the plate still tilted `+4.5°` → launches to `+124.8 mm/s`.
+     - Because `+124.8 > Vmax = 42 mm/s`, the velocity loop reverses `roll_cmd` to **`-2.12°`** (`u_along = -1.10°`) to brake.
+     - Over the `110 ms` delay + `3°` backlash + slight uphill central MDF bowing at `y ≈ 68 mm`, that `-2.12°` backward tilt **over-brakes and reverses the ball back into the top wall at `-152.3 mm/s` (`t = 206.52 s`)**, sustaining a `1.6 s` limit cycle in narrow corridors.
+     - *Control-theory verdict on removing velocity control:* **Removing velocity damping (`kd = 0`) would destabilize the double-integrator plant** ($\ddot{x} = K_g\theta$, $-180^\circ$ phase). The clean fix is **asymmetric / non-reversing braking** along the path (when `v_along > 0` in the desired direction, cap reverse braking at `0°` or `-0.4°` so the controller never flips the `3°` backlash backward to reverse the ball!) + a **`150–200 ms` wall-rebound hold guard** (`[S2]` CDC 2024) on sharp velocity sign flips + a flat/smooth rolling surface.
+  2. **1-Frame Jitter False Integral Reset (`Seg 5`, `t = 444.1 → 450.1 s`):** At `(39.8, 76.4) mm`, `u_along` climbed to `+2.11°` (`cmd = +4.04°`), then a single `±1 mm` Dynamic-`H` jitter frame spiked `v_along > 15 mm/s` and triggered the 1-step breakaway reset (`cmd` dropped back to `+1.20°`). Next-session fix: require `v_along > 20 mm/s` **and** `≥ 4 mm` real displacement from standstill before resetting the integral (plus clicking `Recalibrate H (c)` so `t_rectify` returns from `8.2 ms` full-frame fallback to `2.3 ms` ROI tracking).
+
+---
+
 ## Procedure — Total Command-to-Vision Delay (Tilt-Step Test, `tools/test_step_latency.py`)
 *Added 2026-12-05 by Krystian Adrian Maron (`feat/validation-step-latency`). **Measured 2026-12-07** on `COM7` + `Camera 1` (`36/40` valid detections, `0` invalid, `4` timeouts; overall **median `109.0 ms`**, **mean `118.3 ms`**, std `63.0 ms`, min `63.3 ms`, p95 `195.8 ms`, max `431.6 ms`).*
 

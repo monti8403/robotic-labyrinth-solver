@@ -876,6 +876,118 @@ def test_logger_self_describing_metadata() -> None:
     print("[PASS] RunLogger self-describing metadata columns (live switch & numpy metrics compat) verified")
 
 
+def test_path_frame_control() -> None:
+    """Verify Enrico follow-up 2 path-frame controller invariants:
+    1) On a straight corridor, |e_cross| = 3 mm (<= 4 mm) gives u_cross == 0.
+    2) Away from the goal, v_along = 30 mm/s with e_along = 10 mm gives u_along >= 0 (no premature braking).
+    3) Inside goal_brake_zone_mm (remaining <= 35 mm), controller can output negative u_along to brake.
+    4) After >= 1 s standstill (|v| < 5 mm/s), along integral resets to 0 in one step on first frame with v_along > 15 mm/s.
+    """
+    cfg = SystemConfig()
+    cfg.control.controller_mode = "cascade_vel"
+    cfg.control.path_frame_control = True
+    cfg.control.kp = 0.015
+    cfg.control.ki = 0.006
+    cfg.control.kd = 0.012
+    cfg.control.integral_limit = 350.0
+    cfg.control.integral_deadband_mm = 5.0
+    cfg.control.cascade_v_max_mm_s = 45.0
+    cfg.control.v_min_mm_s = 20.0
+    cfg.control.rolling_ff_deg = 0.0
+    cfg.control.cross_deadband_mm = 4.0
+    cfg.control.goal_brake_zone_mm = 35.0
+    cfg.control.backlash_roll_deg = 0.0
+    cfg.control.backlash_pitch_deg = 0.0
+    cfg.control.roll_trim_deg = 0.0
+    cfg.control.pitch_trim_deg = 0.0
+
+    # Verify CarrotTracker tangent_at & is_straight_ahead on a straight + 90 deg L-path
+    ct = CarrotTracker(lookahead_mm=32.0, acceptance_radius_mm=14.0)
+    l_path = [(float(x), 50.0) for x in range(0, 121, 2)] + [(120.0, float(y)) for y in range(52, 151, 2)]
+    ct.set_path(l_path)
+    ct.update(20.0, 50.0)
+    tan_straight = ct.tangent_at(ct.progress_s)
+    assert tan_straight is not None and abs(tan_straight[0] - 1.0) < 1e-3 and abs(tan_straight[1]) < 1e-3
+    assert ct.is_straight_ahead(20.0) is True
+    # Near the 90 deg corner (s = 100, lookahead = 32 reaches around corner) -> NOT straight!
+    ct.resync_full_path()
+    ct.update(100.0, 50.0)
+    assert ct.is_straight_ahead(20.0) is False
+
+    pid = DecoupledDualPID(cfg.control)
+
+    # 1) On a straight path (+X tangent), |e_cross| = 3 mm <= 4 mm -> u_cross == 0.0
+    pid.reset()
+    out1 = pid.update(
+        target_xy_mm=(132.0, 53.0),
+        pos_xy_mm=(100.0, 50.0),
+        vel_xy_mm_s=(25.0, 0.0),
+        dt_s=0.05,
+        path_tangent=(1.0, 0.0),
+        remaining_path_mm=100.0,
+        straight_corridor=True,
+        has_path_los=True,
+    )
+    assert abs(out1.u_cross_deg) < 1e-9, f"Expected u_cross == 0 inside 4 mm deadband, got {out1.u_cross_deg}"
+
+    # 2) Away from goal, v_along = 30 mm/s with small e_along = 10 mm -> u_along >= 0 (never brakes below v_max)
+    pid.reset()
+    out2 = pid.update(
+        target_xy_mm=(110.0, 50.0),
+        pos_xy_mm=(100.0, 50.0),
+        vel_xy_mm_s=(30.0, 0.0),
+        dt_s=0.05,
+        path_tangent=(1.0, 0.0),
+        remaining_path_mm=100.0,
+        straight_corridor=True,
+        has_path_los=True,
+    )
+    assert out2.u_along_deg >= 0.0, f"Expected u_along >= 0 away from goal at v=30 mm/s, got {out2.u_along_deg}"
+
+    # 3) Inside goal_brake_zone_mm (remaining = 20 mm <= 35 mm), controller CAN brake (u_along < 0)
+    pid.reset()
+    out3 = pid.update(
+        target_xy_mm=(110.0, 50.0),
+        pos_xy_mm=(100.0, 50.0),
+        vel_xy_mm_s=(35.0, 0.0),
+        dt_s=0.05,
+        path_tangent=(1.0, 0.0),
+        remaining_path_mm=20.0,
+        straight_corridor=True,
+        has_path_los=True,
+    )
+    assert out3.u_along_deg < -0.1, f"Expected negative braking u_along inside goal brake zone, got {out3.u_along_deg}"
+
+    # 4) After >= 1.0 s standstill (|v| < 5 mm/s), along integral resets to 0 in ONE step on first frame with v_along > 15 mm/s
+    pid.reset()
+    for _ in range(25):  # 1.25 s standstill
+        pid.update(
+            target_xy_mm=(132.0, 50.0),
+            pos_xy_mm=(100.0, 50.0),
+            vel_xy_mm_s=(0.0, 0.0),
+            dt_s=0.05,
+            path_tangent=(1.0, 0.0),
+            remaining_path_mm=100.0,
+            straight_corridor=True,
+            has_path_los=True,
+        )
+    int_before = pid._vel_int_along
+    assert int_before > 30.0, f"Expected positive stall integral before breakaway, got {int_before}"
+    # Single frame at v_along = 20 mm/s (v_ref_along = 40 -> ev_along = +20, so single-step integral contribution is only 20*0.05 = 1.0)
+    pid.update(
+        target_xy_mm=(132.0, 50.0),
+        pos_xy_mm=(100.0, 50.0),
+        vel_xy_mm_s=(20.0, 0.0),
+        dt_s=0.05,
+        path_tangent=(1.0, 0.0),
+        remaining_path_mm=100.0,
+        straight_corridor=True,
+        has_path_los=True,
+    )
+    assert pid._vel_int_along <= 2.0, f"Expected 1-step integral reset at breakaway: {int_before} -> {pid._vel_int_along}"
+    print("[PASS] Path-frame control (tangent, straight cross-deadband, v_min floor, goal brake, 1-step reset) verified")
+
+
 if __name__ == "__main__":
     test_closed_form_ik()
     test_synthetic_vision_and_planner()
@@ -896,4 +1008,5 @@ if __name__ == "__main__":
     test_carrot_tracker_and_backlash_hysteresis()
     test_smooth_ramp_pid_and_cascade_velocity()
     test_logger_self_describing_metadata()
+    test_path_frame_control()
     print("\nALL UNIT TESTS PASSED.")

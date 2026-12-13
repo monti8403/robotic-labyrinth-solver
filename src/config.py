@@ -134,6 +134,11 @@ class ControlConfig:
     controller_mode: str = "classic_pid"  # "classic_pid" | "smooth_pid" | "cascade_vel"
     cascade_v_max_mm_s: float = 45.0
     stiction_ff_deg: float = 0.0
+    path_frame_control: bool = False
+    v_min_mm_s: float = 20.0
+    rolling_ff_deg: float = 0.0
+    cross_deadband_mm: float = 4.0
+    goal_brake_zone_mm: float = 35.0
     geofence_margin_mm: float = 25.0
     failsafe_timeout_ms: float = 500.0
 
