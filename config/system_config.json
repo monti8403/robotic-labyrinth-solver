@@ -79,7 +79,7 @@
     "adaptive_block_size": 31,
     "adaptive_c": 10,
     "morph_close_px": 5,
-    "ball_radius_mm": 7.0,
+    "ball_radius_mm": 10.05,
     "safety_margin_mm": 1.5,
     "grid_size": 100,
     "wall_hsv": {
