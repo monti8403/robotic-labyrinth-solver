@@ -26,8 +26,9 @@ from src.actuator import closed_form_ik_deg
 from src.config import SystemConfig
 from src.control import BacklashCompensator, DecoupledDualPID, WaypointManager
 from src.logger import CSV_COLUMNS, RunLogger
-from src.planner import plan_centerline_astar
-from src.ui_tk import ThreadedCamera, compute_letterbox, map_canvas_to_image_xy
+from src.planner import plan_centerline_astar, point_to_segment_dist_mm
+from src.ui_calibration import count_marker_candidates
+from src.ui_tk import ThreadedCamera, compute_letterbox, configure_notebook_style, map_canvas_to_image_xy
 from src.vision import (
     BallDetection,
     BallJumpGate,
@@ -170,6 +171,11 @@ def test_paper_maze_red_cyan_black_and_trim() -> None:
         assert legacy_cfg.control.roll_trim_deg == 0.0
 
     # 2) Paper maze synthetic scene: white paper, 4 red markers, cyan walls, black 14 mm ball (208x197 mm)
+    cfg.ball_hsv.h_low, cfg.ball_hsv.h_high = 0, 180
+    cfg.ball_hsv.s_low, cfg.ball_hsv.s_high = 0, 232
+    cfg.ball_hsv.v_low, cfg.ball_hsv.v_high = 0, 66
+    cfg.ball_hsv.min_area_px = 150
+    cfg.ball_hsv.min_circularity = 0.5
     assert cfg.board.width_mm == 208.0 and cfg.board.height_mm == 197.0
     assert cfg.board.rectified_w_px == 500 and cfg.board.rectified_h_px == 474
     vision = VisionPipeline(cfg)
@@ -517,6 +523,92 @@ def test_ball_jump_gate() -> None:
     print("[PASS] BallJumpGate single-frame outlier rejection & fast re-acquisition verified")
 
 
+def test_unified_gui_helpers() -> None:
+    import src.main as main_mod
+
+    assert callable(main_mod.main) and callable(configure_notebook_style)
+    cfg = SystemConfig()
+    pid = DecoupledDualPID(cfg.control)
+    cfg.control.kp = 0.042
+    cfg.control.backlash_roll_deg = 1.9
+    cfg.control.backlash_pitch_deg = 2.7
+    pid.sync_from_config()
+    assert abs(pid.pid_x.kp - 0.042) < 1e-9 and abs(pid.pid_y.kp - 0.042) < 1e-9
+    assert abs(pid.backlash_roll.backlash_deg - 1.9) < 1e-9
+    assert abs(pid.backlash_pitch.backlash_deg - 2.7) < 1e-9
+
+    mask = np.zeros((300, 400), dtype=np.uint8)
+    for cx, cy in ((50, 50), (350, 50), (350, 250), (50, 250)):
+        cv2.circle(mask, (cx, cy), 12, 255, -1)
+    assert count_marker_candidates(mask, cfg.marker_hsv) == 4
+    mask_two = np.zeros((300, 400), dtype=np.uint8)
+    for cx, cy in ((50, 50), (350, 250)):
+        cv2.circle(mask_two, (cx, cy), 12, 255, -1)
+    assert count_marker_candidates(mask_two, cfg.marker_hsv) == 2
+    print("[PASS] Unified GUI helpers (sync_from_config & marker count) verified")
+
+
+def test_dynamic_homography_roi_tracking() -> None:
+    cfg = SystemConfig()
+    cfg.marker_hsv.h_low, cfg.marker_hsv.h_high = 168, 10
+    cfg.marker_hsv.s_low, cfg.marker_hsv.s_high = 120, 255
+    cfg.marker_hsv.v_low, cfg.marker_hsv.v_high = 80, 255
+    vision = VisionPipeline(cfg)
+
+    def make_frame(corners: np.ndarray, hide_idx: int = -1) -> np.ndarray:
+        img = np.full((720, 1280, 3), (200, 200, 200), dtype=np.uint8)
+        for i, (cx, cy) in enumerate(corners.astype(int)):
+            if i == hide_idx:
+                continue
+            cv2.rectangle(img, (cx - 10, cy - 10), (cx + 10, cy + 10), (20, 20, 235), -1)
+        return img
+
+    c0 = np.array([[300.0, 120.0], [920.0, 130.0], [900.0, 600.0], [280.0, 590.0]], dtype=np.float32)
+    f0 = make_frame(c0)
+    ok0, n0 = vision.update_dynamic_homography(f0)
+    assert ok0 and n0 == 4 and vision.H is not None
+
+    # Tilt-shifted frame (+18 px in x, -12 px in y): tracked via fast local ROI
+    c1 = c0 + np.array([18.0, -12.0], dtype=np.float32)
+    f1 = make_frame(c1)
+    ok1, n1 = vision.update_dynamic_homography(f1)
+    assert ok1 and n1 == 4
+    err1 = float(np.max(np.linalg.norm(vision._last_corners_px - c1, axis=1)))
+    assert err1 < 1.0, f"Dynamic ROI homography corner error too high: {err1:.2f} px"
+    H_prev = vision.H.copy()
+
+    # Occluded corner frame: holds last valid H cleanly without crashing or corrupting H
+    f_occ = make_frame(c1, hide_idx=2)
+    ok_occ, n_occ = vision.update_dynamic_homography(f_occ)
+    assert (not ok_occ) and n_occ == 3
+    assert np.allclose(vision.H, H_prev), "Occluded frame must hold previous valid H"
+    print(f"[PASS] Dynamic per-frame H(t) ROI tracking & occlusion hold verified (err={err1:.2f}px)")
+
+
+def test_speckle_filter_and_segment_distance() -> None:
+    # 1) Connected-component speckle filter removes tiny <35 px^2 corridor specks while keeping real walls
+    cfg = SystemConfig()
+    cfg.maze.wall_mode = "manual_thresh"
+    cfg.maze.manual_gray_thresh = 100
+    cfg.maze.ball_radius_mm = 10.05
+    cfg.maze.safety_margin_mm = 0.0
+    sz = cfg.board.rectified_px
+    board = np.full((sz, sz, 3), (235, 235, 235), dtype=np.uint8)
+    cv2.rectangle(board, (0, 0), (sz - 1, sz - 1), (15, 15, 15), 10)
+    # 3x3 px isolated speck right in the middle of open space (area ~9 px^2 < 35)
+    cv2.rectangle(board, (248, 248), (251, 251), (10, 10, 10), -1)
+    vp = VisionPipeline(cfg)
+    mm = vp.segment_maze(board, mask_out_ball=False)
+    assert mm.walls_bin_px[250, 250] == 0, "Tiny isolated speckle was not filtered out!"
+    assert mm.walls_bin_px[5, 250] == 255, "Real outer wall was wrongly removed!"
+
+    # 2) point_to_segment_dist_mm geometry check
+    assert abs(point_to_segment_dist_mm(50.0, 10.0, 0.0, 0.0, 100.0, 0.0) - 10.0) < 1e-6
+    assert abs(point_to_segment_dist_mm(130.0, 40.0, 0.0, 0.0, 100.0, 0.0) - 50.0) < 1e-6
+    assert abs(point_to_segment_dist_mm(10.0, 10.0, 10.0, 10.0, 10.0, 10.0)) < 1e-9
+    print("[PASS] Wall speckle filter (<35 px^2) & off-path segment distance verified")
+
+
 if __name__ == "__main__":
     test_closed_form_ik()
     test_synthetic_vision_and_planner()
@@ -531,4 +623,7 @@ if __name__ == "__main__":
     test_backlash_compensator()
     test_integral_deadband_and_backlash_failsafe_preserve()
     test_ball_jump_gate()
+    test_unified_gui_helpers()
+    test_dynamic_homography_roi_tracking()
+    test_speckle_filter_and_segment_distance()
     print("\nALL UNIT TESTS PASSED.")

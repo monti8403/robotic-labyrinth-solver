@@ -27,6 +27,26 @@ class PlanResult:
     expanded_nodes: int
 
 
+def point_to_segment_dist_mm(
+    px: float,
+    py: float,
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+) -> float:
+    """Euclidean distance from point (px, py) to line segment [(ax, ay), (bx, by)] in mm."""
+    abx = bx - ax
+    aby = by - ay
+    denom = abx * abx + aby * aby
+    if denom <= 1e-12:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * abx + (py - ay) * aby) / denom))
+    proj_x = ax + t * abx
+    proj_y = ay + t * aby
+    return math.hypot(px - proj_x, py - proj_y)
+
+
 def _nearest_free_cell(grid: np.ndarray, r: int, c: int, max_radius: int = 15) -> Optional[Tuple[int, int]]:
     h, w = grid.shape
     r = max(0, min(h - 1, r))

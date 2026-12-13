@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import threading
 import time
 import tkinter as tk
 from pathlib import Path
-from typing import Optional, Tuple
+from tkinter import ttk
+from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -23,8 +25,11 @@ from .actuator import EnricoESP32Actuator, create_actuator
 from .config import DEFAULT_CONFIG_PATH, SystemConfig
 from .control import DecoupledDualPID, WaypointManager
 from .logger import RunLogger
-from .planner import PlanResult, plan_centerline_astar
+from .planner import PlanResult, plan_centerline_astar, point_to_segment_dist_mm
+from .ui_calibration import CalibrationTab, count_marker_candidates
 from .ui_tk import (
+    FONT_MONO,
+    FONT_UI,
     THEME,
     Card,
     LegendCard,
@@ -33,6 +38,7 @@ from .ui_tk import (
     TelemetryGrid,
     ThreadedCamera,
     VideoPane,
+    configure_notebook_style,
     configure_root,
     make_button,
     make_checkbutton,
@@ -52,22 +58,34 @@ from .vision import (
 def open_camera(cfg: SystemConfig, camera_override: Optional[int] = None) -> cv2.VideoCapture:
     idx = cfg.camera.index if camera_override is None else camera_override
     api = cv2.CAP_DSHOW if cfg.camera.use_dshow else cv2.CAP_ANY
-    cap = cv2.VideoCapture(idx, api)
-    if not cap.isOpened():
-        cap.release()
-        cap = cv2.VideoCapture(idx, cv2.CAP_ANY)
-    if not cap.isOpened():
-        raise RuntimeError(
-            f"Could not open webcam at index {idx} (use_dshow={cfg.camera.use_dshow}). "
-            "Check USB connection and close other camera apps."
-        )
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, cfg.camera.width)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, cfg.camera.height)
-    cap.set(cv2.CAP_PROP_FPS, cfg.camera.fps)
-    if not cfg.camera.auto_exposure:
-        cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)
-        cap.set(cv2.CAP_PROP_EXPOSURE, cfg.camera.exposure)
-    return cap
+    last_cap: Optional[cv2.VideoCapture] = None
+    for attempt in range(2):
+        cap = cv2.VideoCapture(idx, api)
+        if not cap.isOpened():
+            cap.release()
+            cap = cv2.VideoCapture(idx, cv2.CAP_ANY)
+        if not cap.isOpened():
+            raise RuntimeError(
+                f"Could not open webcam at index {idx} (use_dshow={cfg.camera.use_dshow}). "
+                "Check USB connection and close other camera apps."
+            )
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, cfg.camera.width)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, cfg.camera.height)
+        if attempt == 0:
+            cap.set(cv2.CAP_PROP_FPS, cfg.camera.fps)
+        if not cfg.camera.auto_exposure:
+            cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)
+            cap.set(cv2.CAP_PROP_EXPOSURE, cfg.camera.exposure)
+        ok, frame = cap.read()
+        if ok and frame is not None and float(frame.mean()) >= 1.0:
+            return cap
+        last_cap = cap
+        if attempt == 0:
+            print("[WARN] Camera returned black warm-up frame; reopening DirectShow stream...")
+            cap.release()
+            time.sleep(0.25)
+    assert last_cap is not None
+    return last_cap
 
 
 def is_in_geofence(
@@ -91,7 +109,8 @@ def main() -> None:
     parser.add_argument("--backend", type=str, default=None, choices=["enrico", "zephyr", "mock"])
     parser.add_argument("--port", type=str, default=None)
     parser.add_argument("--dry-run", action="store_true", help="Force MockActuator (no serial hardware)")
-    parser.add_argument("--open-plate", action="store_true", help="Ignore maze walls for blank-sheet PID verification (M3)")
+    parser.add_argument("--open-plate", action="store_true", help="Start in open-plate PID mode (M3)")
+    parser.add_argument("--calibrate", action="store_true", help="Open directly on Tab 1 (Vision & Maze Calibration)")
     parser.add_argument(
         "--geofence-mm",
         type=float,
@@ -114,13 +133,13 @@ def main() -> None:
     logs_dir = Path(args.config).resolve().parent.parent / "logs"
     logger = RunLogger(logs_dir=logs_dir, prefix=f"closedloop_{backend}")
 
-    print(f"[INFO] Opening webcam (backend={backend}, port={port})...")
-    cam = ThreadedCamera(open_camera(cfg, args.camera))
-
     if backend != "mock":
         print(f"[INFO] Connecting actuator '{backend}' on {port}...")
         actuator.connect()
         print("[INFO] Actuator connected (starts PWM OFF; press 'r' to arm, 'd'/SPACE to stop PWM).")
+
+    print(f"[INFO] Opening webcam (backend={backend}, port={port})...")
+    cam_holder: List[ThreadedCamera] = [ThreadedCamera(open_camera(cfg, args.camera))]
 
     maze_map: Optional[MazeMap] = None
     cached_wall_tint: Optional[np.ndarray] = None
@@ -130,6 +149,7 @@ def main() -> None:
     plan_gen = 0
     plan_in_progress = False
     pending_plan: Optional[Tuple[int, PlanResult, float, Tuple[float, float], Tuple[float, float]]] = None
+    vision_dirty = False
 
     pwm_active = False
     control_active = False
@@ -163,16 +183,61 @@ def main() -> None:
     last_fps = 0.0
     last_failsafe = 0
     last_geofence_tripped = False
+    last_dyn_h_status = "STATIC"
+    offpath_since_t: Optional[float] = None
+    last_auto_replan_t = 0.0
+    last_tracked_wp_idx = -1
+    solver_toast_text = ""
+    solver_toast_tone = "accent"
+    solver_toast_until = 0.0
 
     root = tk.Tk()
-    mode_tag = "OPEN-PLATE" if args.open_plate else "MAZE SOLVER"
-    configure_root(root, f"Robotic Labyrinth — {mode_tag} ({backend}:{port})", "1340x840", (900, 560), defer_show=True)
+    configure_root(root, f"Robotic Labyrinth Studio ({backend}:{port})", "1380x860", (920, 600), defer_show=True)
+    configure_notebook_style(root)
 
-    paned = make_paned(root, orient=tk.HORIZONTAL)
+    notebook = ttk.Notebook(root, style="Dark.TNotebook")
+    notebook.pack(fill=tk.BOTH, expand=True)
+    calib_frame = tk.Frame(notebook, bg=THEME["bg"])
+    solver_frame = tk.Frame(notebook, bg=THEME["bg"])
+    notebook.add(calib_frame, text="  1. Calibration (Vision & Maze)  ")
+    notebook.add(solver_frame, text="  2. Solver (M3 Open-Plate / M4 Maze)  ")
+
+    paned = make_paned(solver_frame, orient=tk.HORIZONTAL)
     paned.pack(fill=tk.BOTH, expand=True)
 
+    open_plate_var = tk.BooleanVar(value=args.open_plate)
+    dyn_h_var = tk.BooleanVar(value=cfg.board.dynamic_homography)
     edt_var = tk.BooleanVar(value=False)
     gf_var = tk.BooleanVar(value=geofence_mm > 0.0)
+
+    def _solver_toast(text: str, tone: str = "accent", duration_s: float = 3.0) -> None:
+        nonlocal solver_toast_text, solver_toast_tone, solver_toast_until, ui_dirty
+        solver_toast_text = text
+        solver_toast_tone = tone
+        solver_toast_until = time.perf_counter() + duration_s
+        ui_dirty = True
+
+    def _invalidate_maze_and_plan() -> None:
+        nonlocal maze_map, cached_wall_tint, cached_edt_color, plan, plan_gen, plan_in_progress, pending_plan, ui_dirty
+        maze_map = None
+        cached_wall_tint = None
+        cached_edt_color = None
+        plan_gen += 1
+        plan = None
+        plan_in_progress = False
+        with plan_lock:
+            pending_plan = None
+        wp_mgr.set_waypoints([])
+        ui_dirty = True
+
+    def _on_calib_vision_changed() -> None:
+        nonlocal vision_dirty
+        vision_dirty = True
+
+    def _save_all_config() -> None:
+        cfg.save(args.config)
+        print(f"[SAVED] Configuration saved to {args.config}")
+        _solver_toast("CONFIG SAVED", "green", 2.5)
 
     def _cache_maze_overlays(m: MazeMap) -> None:
         nonlocal cached_wall_tint, cached_edt_color
@@ -235,11 +300,13 @@ def main() -> None:
         threading.Thread(target=_worker, name="AStarPlanner", daemon=True).start()
 
     def render_hud_and_ui() -> None:
+        is_open_plate = open_plate_var.get()
+        mode_tag = "OPEN-PLATE" if is_open_plate else "MAZE SOLVER"
         if latest_rect is not None:
             hud = latest_rect.copy()
-            if edt_var.get() and cached_edt_color is not None:
+            if (not is_open_plate) and edt_var.get() and cached_edt_color is not None:
                 hud = cv2.addWeighted(hud, 0.55, cached_edt_color, 0.45, 0)
-            elif cached_wall_tint is not None:
+            elif (not is_open_plate) and cached_wall_tint is not None:
                 hud = cv2.addWeighted(hud, 0.85, cached_wall_tint, 0.35, 0)
 
             ppm = cfg.board.px_per_mm
@@ -272,6 +339,7 @@ def main() -> None:
             video_pane.set_subtitle(f"{cfg.board.width_mm:.0f}x{cfg.board.height_mm:.0f} mm | {last_fps:.1f} FPS")
             video_pane.update_frame(hud)
 
+        now = time.perf_counter()
         status = "PWM OFF" if not pwm_active else ("ACTIVE" if control_active else "HOLD")
         if last_geofence_tripped:
             status += " [GEOFENCE]"
@@ -279,11 +347,14 @@ def main() -> None:
             status += " [FAILSAFE]"
         elif plan_in_progress:
             status += " [PLANNING]"
-        elif wp_mgr.goal_reached and not args.open_plate:
+        elif wp_mgr.goal_reached and not is_open_plate:
             status += " [GOAL]"
 
-        tone = "muted" if not pwm_active else ("red" if last_failsafe else ("green" if control_active else "accent"))
-        banner.set(status, tone)
+        if now < solver_toast_until and solver_toast_text:
+            banner.set(f"{status} | {solver_toast_text}", solver_toast_tone)
+        else:
+            tone = "muted" if not pwm_active else ("red" if last_failsafe else ("green" if control_active else "accent"))
+            banner.set(status, tone)
 
         telemetry.set("FPS", f"{last_fps:.1f}")
         telemetry.set("Capture Wait", f"{last_cap_ms:.1f} ms")
@@ -294,13 +365,15 @@ def main() -> None:
         telemetry.set("Ball (x, y)", f"{last_fx:.1f}, {last_fy:.1f} mm" if last_ball_found else "NOT FOUND")
         telemetry.set("Velocity", f"{last_vx:+.1f}, {last_vy:+.1f} mm/s" if last_ball_found else "--")
         telemetry.set("Waypoint", f"{wp_mgr.idx}/{max(0, len(wp_mgr.waypoints) - 1)}" if wp_mgr.waypoints else "--")
+        telemetry.set("Dynamic H", last_dyn_h_status)
         telemetry.set("Solver Mode", mode_tag)
 
     def on_board_click(ix: int, iy: int) -> None:
         nonlocal goal_mm, plan, plan_gen, plan_in_progress, pending_plan, ui_dirty
+        is_open_plate = open_plate_var.get()
         gx_mm = ix * cfg.board.mm_per_px
         gy_mm = iy * cfg.board.mm_per_px
-        if args.open_plate and gf_var.get() and geofence_mm > 0.0:
+        if is_open_plate and gf_var.get() and geofence_mm > 0.0:
             m = geofence_mm
             gx_mm = max(m, min(cfg.board.width_mm - m, gx_mm))
             gy_mm = max(m, min(cfg.board.height_mm - m, gy_mm))
@@ -310,11 +383,11 @@ def main() -> None:
         plan_in_progress = False
         with plan_lock:
             pending_plan = None
-        if args.open_plate and last_ball_found:
+        if is_open_plate and last_ball_found:
             plan = PlanResult(success=True, path_cells=[], waypoints_mm=[(last_fx, last_fy), goal_mm], expanded_nodes=0)
             wp_mgr.set_waypoints(plan.waypoints_mm)
             print(f"[INFO] Open-plate target set to ({goal_mm[0]:.1f}, {goal_mm[1]:.1f}) mm.")
-        elif (not args.open_plate) and maze_map is not None and last_ball_found and latest_rect is not None:
+        elif (not is_open_plate) and maze_map is not None and last_ball_found and latest_rect is not None:
             _launch_astar_async(plan_gen, maze_map, (last_fx, last_fy), goal_mm, latest_rect.copy())
         ui_dirty = True
         if latest_rect is not None:
@@ -326,9 +399,9 @@ def main() -> None:
         "Click board to set Goal",
         on_click=on_board_click,
     )
-    side = ScrollableSidePanel(paned, width=385)
+    side = ScrollableSidePanel(paned, width=390)
     paned.add(video_pane, stretch="always", minsize=460)
-    paned.add(side, stretch="never", minsize=320)
+    paned.add(side, stretch="never", minsize=330)
 
     banner = StatusBanner(side.body, "PWM OFF")
     tel_card = Card(side.body, "Live Telemetry")
@@ -344,6 +417,7 @@ def main() -> None:
             "Ball (x, y)",
             "Velocity",
             "Waypoint",
+            "Dynamic H",
             "Solver Mode",
         ],
     )
@@ -375,6 +449,7 @@ def main() -> None:
                 mark_dirty()
                 print("[INFO] PWM ARMED & closed-loop PID ACTIVE (press 'r' to pause in HOLD, 'd'/SPACE for PWM OFF).")
             else:
+                _solver_toast("FAILED TO ENABLE ACTUATOR", "red", 3.0)
                 print("[WARN] Failed to enable actuator.")
         elif control_active:
             control_active = False
@@ -391,30 +466,37 @@ def main() -> None:
             mark_dirty()
             print("[INFO] Closed-loop PID RESUMED.")
 
+    def reconnect_camera() -> None:
+        nonlocal last_frame_seq, latest_frame, latest_rect
+        if pwm_active:
+            stop_pwm()
+        cam_holder[0].stop_and_release()
+        cam_holder[0] = ThreadedCamera(open_camera(cfg, args.camera))
+        last_frame_seq = -1
+        latest_frame = None
+        latest_rect = None
+        mark_dirty()
+        print("[INFO] Webcam reconnected cleanly.")
+
     def recalibrate_h() -> None:
-        nonlocal maze_map, cached_wall_tint, cached_edt_color, plan, plan_gen, plan_in_progress, pending_plan
         if latest_frame is None:
+            _solver_toast("NO CAMERA FRAME YET", "amber", 3.0)
             return
-        corners, _ = vision.detect_colored_markers(latest_frame)
+        corners, mask = vision.detect_colored_markers(latest_frame)
         if corners is not None:
             vision.compute_homography(corners)
             cfg.save(args.config)
-            maze_map = None
-            cached_wall_tint = None
-            cached_edt_color = None
-            plan_gen += 1
-            plan = None
-            plan_in_progress = False
-            with plan_lock:
-                pending_plan = None
-            mark_dirty()
+            _invalidate_maze_and_plan()
+            _solver_toast("H UPDATED & SAVED", "green", 3.0)
             print("[INFO] Homography updated & saved.")
         else:
-            print("[WARN] Could not detect 4 valid colored markers.")
+            n_found = count_marker_candidates(mask, cfg.marker_hsv)
+            _solver_toast(f"H FAILED ({n_found}/4 markers) — use Calibration tab", "amber", 4.0)
+            print(f"[WARN] Could not detect 4 valid colored markers ({n_found}/4 found). Use Tab 1 Calibration (4-Click H).")
 
     def resegment_maze() -> None:
         nonlocal maze_map, plan, plan_gen, plan_in_progress, pending_plan
-        if args.open_plate or latest_rect is None:
+        if open_plate_var.get() or latest_rect is None:
             return
         maze_map = vision.segment_maze(latest_rect, mask_out_ball=True)
         _cache_maze_overlays(maze_map)
@@ -424,6 +506,7 @@ def main() -> None:
         with plan_lock:
             pending_plan = None
         mark_dirty()
+        _solver_toast(f"MAZE RE-SEGMENTED ({cfg.maze.wall_mode})", "accent", 2.5)
         print(f"[INFO] Maze re-segmented (mode={cfg.maze.wall_mode}, Otsu={maze_map.otsu_threshold:.1f}).")
 
     def toggle_geofence() -> None:
@@ -432,6 +515,33 @@ def main() -> None:
             geofence_mm = cfg.control.geofence_margin_mm if cfg.control.geofence_margin_mm > 0.0 else 18.0
         mark_dirty()
         print(f"[INFO] Geofence {'ON' if gf_var.get() else 'OFF'} ({geofence_mm:.1f} mm).")
+
+    def toggle_open_plate() -> None:
+        nonlocal geofence_mm, goal_mm
+        is_open = open_plate_var.get()
+        if args.geofence_mm is None:
+            geofence_mm = cfg.control.geofence_margin_mm if is_open else 5.0
+            gf_var.set(geofence_mm > 0.0)
+        if is_open:
+            goal_mm = (cfg.board.width_mm * 0.5, cfg.board.height_mm * 0.5)
+            reseg_btn.configure(state=tk.DISABLED)
+        else:
+            goal_mm = (float(cfg.planner.goal_xy_mm[0]), float(cfg.planner.goal_xy_mm[1]))
+            reseg_btn.configure(state=tk.NORMAL)
+        _invalidate_maze_and_plan()
+        _solver_toast("OPEN-PLATE MODE" if is_open else "MAZE SOLVER MODE", "accent", 2.5)
+
+    def nudge_trim(axis: str, delta: float) -> None:
+        if axis == "roll":
+            cfg.control.roll_trim_deg = round(cfg.control.roll_trim_deg + delta, 2)
+        else:
+            cfg.control.pitch_trim_deg = round(cfg.control.pitch_trim_deg + delta, 2)
+        mark_dirty()
+        _solver_toast(
+            f"TRIM R={cfg.control.roll_trim_deg:+.2f}° P={cfg.control.pitch_trim_deg:+.2f}°",
+            "accent",
+            2.5,
+        )
 
     ctrl_card = Card(side.body, "Operational Controls")
     r1 = tk.Frame(ctrl_card.body, bg=THEME["card"])
@@ -449,8 +559,86 @@ def main() -> None:
     reseg_btn.pack(side=tk.LEFT, fill=tk.X, expand=True)
     if args.open_plate:
         reseg_btn.configure(state=tk.DISABLED)
+
+    r3 = tk.Frame(ctrl_card.body, bg=THEME["card"])
+    r3.pack(fill=tk.X, pady=(0, 4))
+    make_button(r3, "Save Config (s)", _save_all_config, bg=THEME["accent"], fg="#0B1220").pack(
+        side=tk.LEFT, fill=tk.X, expand=True
+    )
+
+    def toggle_dyn_h() -> None:
+        cfg.board.dynamic_homography = bool(dyn_h_var.get())
+        mark_dirty()
+        _solver_toast("DYNAMIC H(t) ON" if cfg.board.dynamic_homography else "STATIC H0", "accent", 2.0)
+
+    make_checkbutton(ctrl_card.body, "Dynamic H(t) per-frame tracking", dyn_h_var, toggle_dyn_h).pack(fill=tk.X)
+    make_checkbutton(ctrl_card.body, "Open-Plate Mode (M3, ignore walls)", open_plate_var, toggle_open_plate).pack(fill=tk.X)
     make_checkbutton(ctrl_card.body, "Show EDT Clearance Heatmap (e)", edt_var, mark_dirty).pack(fill=tk.X)
     make_checkbutton(ctrl_card.body, "Enable Border Geofence (g)", gf_var, toggle_geofence).pack(fill=tk.X)
+
+    # Quick Bench Tuning Card (trim +/-0.1 deg + live acceptance radius, backlash & integral limit)
+    tune_card = Card(side.body, "Quick Bench Tuning")
+    tr1 = tk.Frame(tune_card.body, bg=THEME["card"])
+    tr1.pack(fill=tk.X, pady=(0, 4))
+    make_button(tr1, "Roll -0.1°", lambda: nudge_trim("roll", -0.1)).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 3))
+    make_button(tr1, "Roll +0.1°", lambda: nudge_trim("roll", +0.1)).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+    make_button(tr1, "Pitch -0.1°", lambda: nudge_trim("pitch", -0.1)).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 3))
+    make_button(tr1, "Pitch +0.1°", lambda: nudge_trim("pitch", +0.1)).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+    accept_var = tk.StringVar(value=f"{cfg.planner.acceptance_radius_mm:.1f}")
+    backlash_r_var = tk.StringVar(value=f"{cfg.control.backlash_roll_deg:.2f}")
+    backlash_p_var = tk.StringVar(value=f"{cfg.control.backlash_pitch_deg:.2f}")
+    int_lim_var = tk.StringVar(value=f"{cfg.control.integral_limit:.0f}")
+
+    er = tk.Frame(tune_card.body, bg=THEME["card"])
+    er.pack(fill=tk.X, pady=(2, 4))
+    for lbl_txt, var in (
+        ("Accept[mm]", accept_var),
+        ("BkR[°]", backlash_r_var),
+        ("BkP[°]", backlash_p_var),
+        ("IntLim", int_lim_var),
+    ):
+        cell = tk.Frame(er, bg=THEME["card"])
+        cell.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 3))
+        tk.Label(cell, text=lbl_txt, bg=THEME["card"], fg=THEME["muted"], font=FONT_UI).pack(anchor="w")
+        tk.Entry(
+            cell,
+            textvariable=var,
+            width=6,
+            bg=THEME["panel"],
+            fg=THEME["fg"],
+            insertbackground=THEME["fg"],
+            relief="flat",
+            font=FONT_MONO,
+        ).pack(fill=tk.X)
+
+    def apply_bench_tuning() -> None:
+        try:
+            acc = max(1.0, float(accept_var.get().strip()))
+            bkr = max(0.0, float(backlash_r_var.get().strip()))
+            bkp = max(0.0, float(backlash_p_var.get().strip()))
+            ilim = max(0.0, float(int_lim_var.get().strip()))
+        except ValueError:
+            _solver_toast("INVALID NUMBER", "red", 2.5)
+            return
+        cfg.planner.acceptance_radius_mm = round(acc, 2)
+        cfg.control.backlash_roll_deg = round(bkr, 2)
+        cfg.control.backlash_pitch_deg = round(bkp, 2)
+        cfg.control.integral_limit = round(ilim, 1)
+        wp_mgr.acceptance_radius_mm = cfg.planner.acceptance_radius_mm
+        pid.sync_from_config()
+        accept_var.set(f"{cfg.planner.acceptance_radius_mm:.1f}")
+        backlash_r_var.set(f"{cfg.control.backlash_roll_deg:.2f}")
+        backlash_p_var.set(f"{cfg.control.backlash_pitch_deg:.2f}")
+        int_lim_var.set(f"{cfg.control.integral_limit:.0f}")
+        mark_dirty()
+        _solver_toast(f"APPLIED (Acc={acc:.1f} Bk={bkr:.2f}/{bkp:.2f} I={ilim:.0f})", "green", 3.0)
+        print(
+            f"[INFO] Applied live tuning: acceptance_radius={acc:.1f} mm, "
+            f"backlash=({bkr:.2f}, {bkp:.2f}) deg, integral_limit={ilim:.0f}."
+        )
+
+    make_button(tune_card.body, "Apply Live Tuning", apply_bench_tuning, bg=THEME["card_hover"]).pack(fill=tk.X)
 
     LegendCard(
         side.body,
@@ -466,11 +654,45 @@ def main() -> None:
             ("r", "Arm PWM / Pause PID (HOLD trim)"),
             ("d / SPACE", "Emergency STOP PWM"),
             ("Click", "Set Goal & replan A*"),
-            ("c / m", "Recalibrate H / Re-segment maze"),
+            ("c / m / s", "Recalibrate H / Re-segment / Save"),
             ("e / g", "Toggle EDT heatmap / Geofence"),
             ("q / ESC", "Quit & save CSV benchmark"),
         ),
     )
+
+    calib_tab = CalibrationTab(
+        calib_frame,
+        cfg=cfg,
+        vision=vision,
+        on_save=_save_all_config,
+        on_vision_changed=_on_calib_vision_changed,
+        on_reconnect_cam=reconnect_camera,
+    )
+
+    # Start on Tab 1 (Calibration) if --calibrate or no H yet, else Tab 2 (Solver)
+    initial_tab = 0 if (args.calibrate or vision.H is None) else 1
+    notebook.select(initial_tab)
+
+    def active_tab_index() -> int:
+        try:
+            return int(notebook.index(notebook.select()))
+        except Exception:
+            return 1
+
+    def on_tab_changed(_event: tk.Event) -> None:  # type: ignore[type-arg]
+        nonlocal vision_dirty
+        idx = active_tab_index()
+        if idx == 0:
+            if pwm_active:
+                stop_pwm()
+            calib_tab.ui_dirty = True
+        else:
+            if vision_dirty:
+                vision_dirty = False
+                _invalidate_maze_and_plan()
+            mark_dirty()
+
+    notebook.bind("<<NotebookTabChanged>>", on_tab_changed)
 
     running = True
     t_start = time.perf_counter()
@@ -485,10 +707,24 @@ def main() -> None:
         if event.keysym == "space":
             stop_pwm()
             return "break"
+        focused = root.focus_get()
+        if isinstance(focused, (tk.Entry, tk.Spinbox)):
+            if event.keysym == "Escape":
+                root.focus_set()
+                return "break"
+            if event.keysym == "Return":
+                apply_bench_tuning()
+                root.focus_set()
+                return "break"
+            return None
         if event.keysym == "Escape" or event.char == "q":
             on_close()
             return "break"
         ch = event.char
+        if active_tab_index() == 0:
+            if calib_tab.handle_key(ch):
+                return "break"
+            return None
         if ch == "d":
             stop_pwm()
         elif ch == "r":
@@ -497,6 +733,8 @@ def main() -> None:
             recalibrate_h()
         elif ch == "m":
             resegment_maze()
+        elif ch == "s":
+            _save_all_config()
         elif ch == "e":
             edt_var.set(not edt_var.get())
             mark_dirty()
@@ -509,14 +747,18 @@ def main() -> None:
     root.bind("<KeyPress>", on_key)
 
     def tick() -> None:
-        nonlocal t_prev, maze_map, plan, plan_in_progress, pending_plan
+        nonlocal t_prev, maze_map, plan, plan_in_progress, pending_plan, plan_gen
         nonlocal last_ball_seen_t, seq_counter, latest_frame, latest_rect
         nonlocal last_frame_seq, ui_dirty, last_ball_found, prev_ball_found, last_fx, last_fy, last_vx, last_vy
         nonlocal last_roll_cmd, last_pitch_cmd, last_cap_ms, last_proc_ms, last_ack_rtt_ms, last_fps
-        nonlocal last_failsafe, last_geofence_tripped
+        nonlocal last_failsafe, last_geofence_tripped, last_dyn_h_status
+        nonlocal offpath_since_t, last_auto_replan_t, last_tracked_wp_idx
 
         if not running:
             return
+
+        tab_idx = active_tab_index()
+        is_open_plate = open_plate_var.get()
 
         done_plan = None
         with plan_lock:
@@ -534,12 +776,16 @@ def main() -> None:
                     print(f"[INFO] A* solved in {plan_ms:.2f} ms ({res.expanded_nodes} nodes, {len(res.waypoints_mm)} wps).")
                     print(f"[INFO] Waypoints (mm): {wps_rounded}")
                 else:
+                    _solver_toast("A* NO PATH — adjust Goal or Wall Mode", "amber", 3.5)
                     print(f"[WARN] A* found no path to goal {target_mm} ({plan_ms:.2f} ms).")
                 ui_dirty = True
 
-        captured = cam.get_latest(last_frame_seq)
+        captured = cam_holder[0].get_latest(last_frame_seq)
         if captured is None:
-            if ui_dirty:
+            if tab_idx == 0 and calib_tab.ui_dirty:
+                calib_tab.ui_dirty = False
+                calib_tab.render(None, last_fps)
+            elif tab_idx == 1 and ui_dirty:
                 ui_dirty = False
                 render_hud_and_ui()
             if running:
@@ -547,12 +793,30 @@ def main() -> None:
             return
 
         last_frame_seq = captured.seq
+        dt_s = max(1e-4, captured.t_end - t_prev)
+        t_prev = captured.t_end
+        last_fps = 1.0 / dt_s
+
+        frame = vision.undistort(captured.frame)
+        latest_frame = frame
+
+        if tab_idx == 0:
+            calib_tab.ui_dirty = False
+            calib_tab.render(frame, last_fps)
+            if running:
+                root.after(8, tick)
+            return
+
         ui_dirty = False
         t1 = time.perf_counter()
         cap_ms = captured.capture_ms
 
-        frame = vision.undistort(captured.frame)
-        latest_frame = frame
+        if dyn_h_var.get():
+            h_updated, h_n = vision.update_dynamic_homography(frame)
+            last_dyn_h_status = f"LOCKED ({h_n}/4)" if h_updated else f"HOLD ({h_n}/4)"
+        else:
+            last_dyn_h_status = "STATIC"
+
         if vision.H is None:
             corners, _ = vision.detect_colored_markers(frame)
             if corners is not None:
@@ -560,9 +824,17 @@ def main() -> None:
                 print("[INFO] Homography calibrated automatically from 4 colored markers.")
             else:
                 vis = frame.copy()
-                cv2.putText(vis, "No Homography! Run calibrate_vision.py or show 4 markers", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 255), 2)
+                cv2.putText(
+                    vis,
+                    "No Homography! Switch to Tab 1 (Calibration) for 4-Click H",
+                    (20, 40),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.65,
+                    (0, 0, 255),
+                    2,
+                )
                 video_pane.update_frame(vis)
-                banner.set("NO HOMOGRAPHY", "red")
+                banner.set("NO HOMOGRAPHY — USE CALIBRATION TAB", "red")
                 if running:
                     root.after(8, tick)
                 return
@@ -571,7 +843,7 @@ def main() -> None:
         latest_rect = rect
         t2 = time.perf_counter()
 
-        if not args.open_plate and maze_map is None:
+        if (not is_open_plate) and maze_map is None:
             maze_map = vision.segment_maze(rect, mask_out_ball=True)
             _cache_maze_overlays(maze_map)
             print(f"[INFO] Maze segmented (mode={cfg.maze.wall_mode}, Otsu={maze_map.otsu_threshold:.1f}).")
@@ -581,9 +853,6 @@ def main() -> None:
         det = jump_gate.filter(raw_det)
         t3 = time.perf_counter()
 
-        dt_s = max(1e-4, captured.t_end - t_prev)
-        t_prev = captured.t_end
-
         if det.found:
             last_ball_seen_t = t3
         fx, fy, vx, vy = step_ball_filter(lpf, det.found, det.x_mm, det.y_mm, dt_s, prev_ball_found)
@@ -591,12 +860,49 @@ def main() -> None:
         t4 = time.perf_counter()
 
         if plan is None and det.found and not plan_in_progress:
-            if args.open_plate:
+            if is_open_plate:
                 plan = PlanResult(success=True, path_cells=[], waypoints_mm=[(fx, fy), goal_mm], expanded_nodes=0)
                 wp_mgr.set_waypoints(plan.waypoints_mm)
                 print(f"[INFO] Open-plate target set to ({goal_mm[0]:.1f}, {goal_mm[1]:.1f}) mm.")
             elif maze_map is not None:
                 _launch_astar_async(plan_gen, maze_map, (fx, fy), goal_mm, rect.copy())
+
+        # Smart Maze Auto-Replan: rescue ball ONLY if it overshoots off the active path (>30 mm for 1.5 s).
+        # Never wipe the integral while the ball is on-path overcoming static friction/glue ridges.
+        if (
+            pwm_active
+            and control_active
+            and (not is_open_plate)
+            and det.found
+            and (not wp_mgr.goal_reached)
+            and (not plan_in_progress)
+            and maze_map is not None
+            and wp_mgr.active_waypoint is not None
+        ):
+            if wp_mgr.idx != last_tracked_wp_idx:
+                last_tracked_wp_idx = wp_mgr.idx
+                offpath_since_t = None
+
+            awx, awy = wp_mgr.active_waypoint
+            prev_wp = wp_mgr.waypoints[max(0, wp_mgr.idx - 1)]
+            seg_dist = point_to_segment_dist_mm(fx, fy, prev_wp[0], prev_wp[1], awx, awy)
+
+            if seg_dist > 30.0:
+                if offpath_since_t is None:
+                    offpath_since_t = t4
+            else:
+                offpath_since_t = None
+
+            if offpath_since_t is not None and (t4 - offpath_since_t) >= 1.5 and (t4 - last_auto_replan_t) >= 3.0:
+                last_auto_replan_t = t4
+                offpath_since_t = None
+                plan_gen += 1
+                pid.reset(reset_backlash=False)
+                _launch_astar_async(plan_gen, maze_map, (fx, fy), goal_mm, rect.copy())
+                _solver_toast(f"AUTO-REPLAN (off-path {seg_dist:.0f} mm)", "amber", 2.5)
+                print(f"[INFO] Auto-replanning A* from ({fx:.1f}, {fy:.1f}) mm: off-path ({seg_dist:.0f} mm).")
+        else:
+            offpath_since_t = None
 
         failsafe = 0
         geofence_tripped = False
@@ -622,7 +928,7 @@ def main() -> None:
             roll_cmd, pitch_cmd = pid.neutral_tilt()
         elif det.found and active_wp is not None:
             active_wp = wp_mgr.update(fx, fy)
-            if wp_mgr.goal_reached and not args.open_plate:
+            if wp_mgr.goal_reached and not is_open_plate:
                 roll_cmd, pitch_cmd = pid.neutral_tilt()
             elif active_wp is not None:
                 out = pid.update(active_wp, (fx, fy), (vx, vy), dt_s)
@@ -637,7 +943,7 @@ def main() -> None:
             if cfg.actuator.use_seq_ack:
                 seq_counter += 1
                 seq = seq_counter
-            if (not control_active) or failsafe or (wp_mgr.goal_reached and not args.open_plate):
+            if (not control_active) or failsafe or (wp_mgr.goal_reached and not is_open_plate):
                 nr, np_ = pid.neutral_tilt()
                 actuator.send_tilt(nr, np_, seq=seq)
             else:
@@ -709,7 +1015,6 @@ def main() -> None:
         last_cap_ms = cap_ms
         last_proc_ms = proc_ms
         last_ack_rtt_ms = ack_rtt_ms
-        last_fps = 1.0 / dt_s
         last_failsafe = failsafe
         last_geofence_tripped = geofence_tripped
 
@@ -725,7 +1030,7 @@ def main() -> None:
     finally:
         running = False
         actuator.close()
-        cam.stop_and_release()
+        cam_holder[0].stop_and_release()
         logger.close_and_summarize()
         try:
             root.destroy()

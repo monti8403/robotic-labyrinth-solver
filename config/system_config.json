@@ -35,21 +35,22 @@
     ],
     "cached_homography": [
       [
-        0.8105183580352614,
-        -0.08733527267036066,
-        -184.02335286766203
+        0.8369852227375998,
+        0.030553399914604623,
+        -309.17275094570545
       ],
       [
-        0.026614326473070195,
-        0.7376385029353046,
-        -63.17137788854849
+        -0.03114317818767743,
+        0.8352943650555368,
+        -20.308707075852695
       ],
       [
-        -8.866221592051331e-05,
-        -0.00012204242880788607,
+        -7.751048329385961e-05,
+        0.00013303508531397265,
         1.0
       ]
-    ]
+    ],
+    "dynamic_homography": true
   },
   "marker_hsv": {
     "h_low": 168,
@@ -63,24 +64,24 @@
     "min_circularity": 0.45
   },
   "ball_hsv": {
-    "h_low": 0,
-    "h_high": 122,
-    "s_low": 0,
-    "s_high": 232,
-    "v_low": 0,
-    "v_high": 105,
+    "h_low": 90,
+    "h_high": 130,
+    "s_low": 90,
+    "s_high": 255,
+    "v_low": 50,
+    "v_high": 255,
     "min_area_px": 150,
     "max_area_px": 5000,
     "min_circularity": 0.3
   },
   "maze": {
-    "wall_mode": "otsu",
+    "wall_mode": "adaptive",
     "manual_gray_thresh": 95,
     "adaptive_block_size": 31,
-    "adaptive_c": 10,
+    "adaptive_c": 24,
     "morph_close_px": 5,
     "ball_radius_mm": 10.05,
-    "safety_margin_mm": 1.5,
+    "safety_margin_mm": 0.0,
     "grid_size": 100,
     "wall_hsv": {
       "h_low": 65,
@@ -100,8 +101,8 @@
   },
   "planner": {
     "edt_weight": 3.0,
-    "los_min_clearance_mm": 2.0,
-    "acceptance_radius_mm": 8.0,
+    "los_min_clearance_mm": 0.5,
+    "acceptance_radius_mm": 10.0,
     "goal_xy_mm": [
       180.0,
       180.0
@@ -119,7 +120,7 @@
     "swap_xy": false,
     "roll_trim_deg": 1.18,
     "pitch_trim_deg": 0.63,
-    "backlash_roll_deg": 2.24,
+    "backlash_roll_deg": 3.0,
     "backlash_pitch_deg": 3.1,
     "backlash_hysteresis_deg": 0.2,
     "geofence_margin_mm": 18.0,

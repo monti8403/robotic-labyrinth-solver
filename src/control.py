@@ -160,6 +160,20 @@ class DecoupledDualPID:
             self.backlash_roll.reset()
             self.backlash_pitch.reset()
 
+    def sync_from_config(self) -> None:
+        """Sync live-edited ControlConfig gains and backlash parameters into runtime objects."""
+        for axis_pid in (self.pid_x, self.pid_y):
+            axis_pid.kp = self.cfg.kp
+            axis_pid.ki = self.cfg.ki
+            axis_pid.kd = self.cfg.kd
+            axis_pid.limit = abs(self.cfg.tilt_max_deg)
+            axis_pid.integral_limit = abs(self.cfg.integral_limit)
+            axis_pid.integral_deadband_mm = max(0.0, float(self.cfg.integral_deadband_mm))
+        self.backlash_roll.backlash_deg = max(0.0, float(self.cfg.backlash_roll_deg))
+        self.backlash_roll.hysteresis_deg = max(0.0, float(self.cfg.backlash_hysteresis_deg))
+        self.backlash_pitch.backlash_deg = max(0.0, float(self.cfg.backlash_pitch_deg))
+        self.backlash_pitch.hysteresis_deg = max(0.0, float(self.cfg.backlash_hysteresis_deg))
+
     def neutral_tilt(self) -> Tuple[float, float]:
         """Return software-leveled neutral (roll_trim_deg, pitch_trim_deg)."""
         return (self.cfg.roll_trim_deg, self.cfg.pitch_trim_deg)

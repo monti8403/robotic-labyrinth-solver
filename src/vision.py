@@ -193,8 +193,17 @@ class VisionPipeline:
     def __init__(self, cfg: SystemConfig) -> None:
         self.cfg = cfg
         self.H: Optional[np.ndarray] = None
+        self._last_corners_px: Optional[np.ndarray] = None
         if cfg.board.cached_homography is not None:
             self.H = np.asarray(cfg.board.cached_homography, dtype=np.float64).reshape(3, 3)
+            try:
+                w_px = float(cfg.board.rectified_w_px - 1)
+                h_px = float(cfg.board.rectified_h_px - 1)
+                dst = np.array([[[0.0, 0.0], [w_px, 0.0], [w_px, h_px], [0.0, h_px]]], dtype=np.float32)
+                inv_h = np.linalg.inv(self.H)
+                self._last_corners_px = cv2.perspectiveTransform(dst, inv_h).reshape(4, 2).astype(np.float32)
+            except np.linalg.LinAlgError:
+                self._last_corners_px = None
 
         self._map1: Optional[np.ndarray] = None
         self._map2: Optional[np.ndarray] = None
@@ -257,15 +266,85 @@ class VisionPipeline:
             return None, mask
         return ordered, mask
 
-    def compute_homography(self, corners_px: np.ndarray) -> np.ndarray:
-        """Compute static 3x3 planar homography H mapping 4 corners to the rectified canvas."""
+    def compute_homography(self, corners_px: np.ndarray, persist: bool = True) -> np.ndarray:
+        """Compute 3x3 planar homography H mapping 4 corners to the rectified canvas."""
         src = order_corners_tl_tr_br_bl(corners_px)
         w_px = float(self.cfg.board.rectified_w_px - 1)
         h_px = float(self.cfg.board.rectified_h_px - 1)
         dst = np.array([[0.0, 0.0], [w_px, 0.0], [w_px, h_px], [0.0, h_px]], dtype=np.float32)
         self.H = cv2.getPerspectiveTransform(src, dst)
-        self.cfg.board.cached_homography = self.H.tolist()
+        self._last_corners_px = src.copy()
+        if persist:
+            self.cfg.board.cached_homography = self.H.tolist()
         return self.H
+
+    def update_dynamic_homography(
+        self,
+        frame_bgr: np.ndarray,
+        roi_half_px: int = 60,
+        max_jump_px: float = 45.0,
+    ) -> Tuple[bool, int]:
+        """Track the 4 corner markers dynamically per frame to eliminate tilt-parallax shift.
+
+        Uses fast local ROIs around the previous 4 corners (~1-2 ms), falling back to full-frame
+        detection when needed and holding the last valid H if any corner is temporarily occluded.
+        Returns (updated_this_frame, n_markers_found).
+        """
+        h_img, w_img = frame_bgr.shape[:2]
+        hsv_cfg = self.cfg.marker_hsv
+
+        if self._last_corners_px is not None:
+            found_pts = np.zeros((4, 2), dtype=np.float32)
+            n_ok = 0
+            for idx in range(4):
+                px, py = float(self._last_corners_px[idx, 0]), float(self._last_corners_px[idx, 1])
+                x0 = max(0, int(round(px)) - roi_half_px)
+                y0 = max(0, int(round(py)) - roi_half_px)
+                x1 = min(w_img, int(round(px)) + roi_half_px)
+                y1 = min(h_img, int(round(py)) + roi_half_px)
+                if (x1 - x0) < 16 or (y1 - y0) < 16:
+                    continue
+                patch = frame_bgr[y0:y1, x0:x1]
+                blurred = cv2.GaussianBlur(patch, (5, 5), 0)
+                hsv = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
+                mask = hsv_mask(hsv, hsv_cfg)
+                mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self._kernel_3)
+                mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self._kernel_5)
+                contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                best_pt: Optional[Tuple[float, float]] = None
+                best_area = -1.0
+                for cnt in contours:
+                    area = cv2.contourArea(cnt)
+                    if hsv_cfg.min_area_px <= area <= hsv_cfg.max_area_px and area > best_area:
+                        m = cv2.moments(cnt)
+                        if m["m00"] > 0:
+                            cx = x0 + m["m10"] / m["m00"]
+                            cy = y0 + m["m01"] / m["m00"]
+                            if math.hypot(cx - px, cy - py) <= max_jump_px:
+                                best_area = area
+                                best_pt = (cx, cy)
+                if best_pt is not None:
+                    found_pts[idx] = best_pt
+                    n_ok += 1
+
+            if n_ok == 4:
+                ordered = order_corners_tl_tr_br_bl(found_pts)
+                edges = [float(np.linalg.norm(ordered[(i + 1) % 4] - ordered[i])) for i in range(4)]
+                quad_area = float(cv2.contourArea(ordered))
+                if min(edges) >= 60.0 and quad_area >= 5000.0 and cv2.isContourConvex(ordered):
+                    self.compute_homography(ordered, persist=False)
+                    return True, 4
+
+        # Full-frame fallback (initial lock or large sudden shift)
+        corners, _ = self.detect_colored_markers(frame_bgr)
+        if corners is not None:
+            if self._last_corners_px is not None:
+                max_shift = float(np.max(np.linalg.norm(corners - self._last_corners_px, axis=1)))
+                if max_shift > 120.0:
+                    return False, 0
+            self.compute_homography(corners, persist=False)
+            return True, 4
+        return False, n_ok if self._last_corners_px is not None else 0
 
     def rectify(self, frame_bgr: np.ndarray) -> np.ndarray:
         if self.H is None:
@@ -331,6 +410,15 @@ class VisionPipeline:
         k_close = max(3, self.cfg.maze.morph_close_px | 1)
         close_se = cv2.getStructuringElement(cv2.MORPH_RECT, (k_close, k_close))
         walls_bin = cv2.morphologyEx(walls_bin, cv2.MORPH_CLOSE, close_se)
+
+        # Remove isolated tiny noise/glue speckles (< 35 px^2) that would inflate into corridor blockers
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(walls_bin, connectivity=8)
+        if num_labels > 1:
+            cleaned = np.zeros_like(walls_bin)
+            for lbl in range(1, num_labels):
+                if stats[lbl, cv2.CC_STAT_AREA] >= 35:
+                    cleaned[labels == lbl] = 255
+            walls_bin = cleaned
 
         # Full-resolution morphological inflation by R_ball + safety_margin
         inflate_mm = self.cfg.maze.ball_radius_mm + self.cfg.maze.safety_margin_mm

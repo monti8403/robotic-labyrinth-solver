@@ -32,6 +32,7 @@ class BoardConfig:
     rectified_px: int = 500
     manual_corners_px: Optional[List[List[float]]] = None
     cached_homography: Optional[List[List[float]]] = None
+    dynamic_homography: bool = True
 
     @property
     def width_mm(self) -> float:

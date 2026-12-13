@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import threading
 import time
 import tkinter as tk
+from tkinter import ttk
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 import cv2
@@ -163,6 +164,35 @@ def present_window(root: tk.Tk) -> None:
     root.deiconify()
     root.lift()
     root.focus_force()
+
+
+def configure_notebook_style(root: tk.Tk) -> ttk.Style:
+    """Apply dark-theme styling to ttk.Notebook tabs matching THEME."""
+    style = ttk.Style(root)
+    try:
+        style.theme_use("clam")
+    except tk.TclError:
+        pass
+    style.configure(
+        "Dark.TNotebook",
+        background=THEME["bg"],
+        borderwidth=0,
+        tabmargins=(6, 4, 6, 0),
+    )
+    style.configure(
+        "Dark.TNotebook.Tab",
+        background=THEME["panel"],
+        foreground=THEME["muted"],
+        padding=(16, 7),
+        font=FONT_UI_BOLD,
+        borderwidth=0,
+    )
+    style.map(
+        "Dark.TNotebook.Tab",
+        background=[("selected", THEME["card"]), ("active", THEME["card_hover"])],
+        foreground=[("selected", THEME["accent"]), ("active", THEME["fg"])],
+    )
+    return style
 
 
 def make_paned(parent: tk.Misc, orient: str = tk.HORIZONTAL) -> tk.PanedWindow:
