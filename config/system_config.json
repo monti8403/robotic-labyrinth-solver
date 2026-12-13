@@ -11,42 +11,42 @@
     "dist_coeffs": null
   },
   "board": {
-    "board_mm": 208.0,
-    "board_width_mm": 208.0,
-    "board_height_mm": 197.0,
+    "board_mm": 220.0,
+    "board_width_mm": 220.0,
+    "board_height_mm": 220.0,
     "rectified_px": 500,
     "manual_corners_px": [
       [
-        531.0,
-        155.0
+        265.5,
+        26.8
       ],
       [
-        904.0,
-        245.0
+        901.2,
+        30.6
       ],
       [
-        795.0,
-        653.0
+        927.5,
+        664.9
       ],
       [
-        406.0,
-        535.0
+        235.9,
+        671.1
       ]
     ],
     "cached_homography": [
       [
-        0.828419286723516,
-        0.06040758644983756,
-        -444.47766275264087
+        0.7374413038533424,
+        0.03547917951591151,
+        -210.5233012250043
       ],
       [
-        -0.06904256899048221,
-        0.7802740185635172,
-        15.493239960989722
+        -0.029062318994430226,
+        0.8081021961338543,
+        -7.073540052719418
       ],
       [
-        -5.82584779778501e-05,
-        5.528043996856683e-05,
+        -6.066738037398762e-05,
+        0.00011501925356644103,
         1.0
       ]
     ],
@@ -83,6 +83,7 @@
     "ball_radius_mm": 10.05,
     "safety_margin_mm": 0.0,
     "grid_size": 100,
+    "close_outer_border": true,
     "wall_hsv": {
       "h_low": 65,
       "h_high": 105,
@@ -106,8 +107,8 @@
     "use_carrot": true,
     "lookahead_mm": 32.0,
     "goal_xy_mm": [
-      90.0,
-      102.0
+      196.0,
+      196.0
     ]
   },
   "control": {
@@ -120,7 +121,7 @@
     "invert_x": true,
     "invert_y": true,
     "swap_xy": false,
-    "roll_trim_deg": 1.18,
+    "roll_trim_deg": 0.48,
     "pitch_trim_deg": 0.63,
     "backlash_roll_deg": 3.0,
     "backlash_pitch_deg": 3.0,
@@ -128,6 +129,7 @@
     "backlash_ramp_deg": 3.0,
     "controller_mode": "cascade_vel",
     "cascade_v_max_mm_s": 45.0,
+    "stiction_ff_deg": 1.0,
     "geofence_margin_mm": 18.0,
     "failsafe_timeout_ms": 500.0
   },

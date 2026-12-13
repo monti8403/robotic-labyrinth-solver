@@ -82,6 +82,7 @@ class MazeConfig:
     ball_radius_mm: float = 8.0
     safety_margin_mm: float = 1.0
     grid_size: int = 100
+    close_outer_border: bool = False
     wall_hsv: HSVRangeConfig = field(
         default_factory=lambda: HSVRangeConfig(
             h_low=75,
@@ -132,6 +133,7 @@ class ControlConfig:
     backlash_ramp_deg: float = 0.0
     controller_mode: str = "classic_pid"  # "classic_pid" | "smooth_pid" | "cascade_vel"
     cascade_v_max_mm_s: float = 45.0
+    stiction_ff_deg: float = 0.0
     geofence_margin_mm: float = 25.0
     failsafe_timeout_ms: float = 500.0
 

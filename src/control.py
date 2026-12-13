@@ -254,6 +254,7 @@ class DecoupledDualPID:
         k_vel = max(1e-4, self.cfg.kd)
         k_ivel = max(0.0, self.cfg.ki)
         v_max = max(10.0, float(self.cfg.cascade_v_max_mm_s))
+        stiction_ff = max(0.0, float(getattr(self.cfg, "stiction_ff_deg", 0.0)))
         lim = abs(self.cfg.tilt_max_deg)
         int_lim = abs(self.cfg.integral_limit)
         db = max(0.0, float(self.cfg.integral_deadband_mm))
@@ -266,20 +267,57 @@ class DecoupledDualPID:
             vx_ref *= scale
             vy_ref *= scale
 
-        def _inner_pi(e_pos: float, ev: float, prev_ev: float, v_int: float) -> Tuple[float, float, float]:
+        # Stribeck / Coulomb static-friction feedforward (Olsson et al. 1998):
+        # Applied only when stationary (|v| < 20 mm/s) and outside deadband, fading smoothly to 0
+        # as the ball starts rolling so breakaway is fast without post-breakaway slingshot.
+        ux_ff, uy_ff = 0.0, 0.0
+        if stiction_ff > 1e-9:
+            e_mag = math.hypot(ex, ey)
+            v_ref_mag = math.hypot(vx_ref, vy_ref)
+            v_speed = math.hypot(vx, vy)
+            err_gate = max(0.0, min(1.0, (e_mag - db) / 10.0))
+            stick_gate = max(0.0, 1.0 - v_speed / 20.0)
+            if err_gate > 0.0 and stick_gate > 0.0 and v_ref_mag > 1e-6:
+                ff_mag = stiction_ff * err_gate * stick_gate
+                ux_ff = ff_mag * (vx_ref / v_ref_mag)
+                uy_ff = ff_mag * (vy_ref / v_ref_mag)
+
+        def _inner_pi(
+            e_pos: float,
+            v_ref_ax: float,
+            v_meas_ax: float,
+            ev: float,
+            prev_ev: float,
+            v_int: float,
+            u_ff: float,
+        ) -> Tuple[float, float, float]:
             # Bleed velocity integral when velocity error flips sign (prevents slingshot)
             if (prev_ev * ev) < 0.0 and abs(ev) > 5.0:
                 v_int *= 0.25
+            # Breakaway integral release when Stribeck FF is enabled: once rolling along target,
+            # bleed stale static-breakaway integral smoothly (tau = 0.15 s) to prevent overspeed.
+            if (
+                stiction_ff > 1e-9
+                and dt_s > 0.0
+                and abs(v_meas_ax) > 15.0
+                and (v_meas_ax * v_ref_ax) > 0.0
+                and (v_int * v_ref_ax) > 0.0
+            ):
+                v_int *= math.exp(-dt_s / 0.15)
             ev_int = ev if abs(e_pos) >= db else 0.0
             proposed = max(-int_lim, min(int_lim, v_int + ev_int * dt_s))
-            u_unsat = k_vel * ev + k_ivel * proposed
+            u_unsat = k_vel * ev + k_ivel * proposed + u_ff
             if -lim <= u_unsat <= lim or (u_unsat > lim and ev < 0.0) or (u_unsat < -lim and ev > 0.0):
                 v_int = proposed
-            u = max(-lim, min(lim, k_vel * ev + k_ivel * v_int))
+            u = max(-lim, min(lim, k_vel * ev + k_ivel * v_int + u_ff))
             return u, ev, v_int
 
-        ux, self._prev_ev_x, self._vel_int_x = _inner_pi(ex, vx_ref - vx, self._prev_ev_x, self._vel_int_x)
-        uy, self._prev_ev_y, self._vel_int_y = _inner_pi(ey, vy_ref - vy, self._prev_ev_y, self._vel_int_y)
+        ux, self._prev_ev_x, self._vel_int_x = _inner_pi(
+            ex, vx_ref, vx, vx_ref - vx, self._prev_ev_x, self._vel_int_x, ux_ff
+        )
+        uy, self._prev_ev_y, self._vel_int_y = _inner_pi(
+            ey, vy_ref, vy, vy_ref - vy, self._prev_ev_y, self._vel_int_y, uy_ff
+        )
         return ux, uy
 
     def update(

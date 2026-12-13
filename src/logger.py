@@ -48,6 +48,27 @@ CSV_COLUMNS = [
     "roll_cmd_deg",
     "pitch_cmd_deg",
     "failsafe",
+    # Self-describing run metadata (Enrico Instruction 0 + goal/trim reproducibility)
+    "controller_mode",
+    "use_carrot",
+    "kp",
+    "ki",
+    "kd",
+    "integral_limit",
+    "backlash_roll_deg",
+    "backlash_pitch_deg",
+    "backlash_hysteresis_deg",
+    "backlash_ramp_deg",
+    "cascade_v_max_mm_s",
+    "lookahead_mm",
+    "goal_reached",
+    "has_path_los",
+    "replan_event",
+    "goal_x_mm",
+    "goal_y_mm",
+    "roll_trim_deg",
+    "pitch_trim_deg",
+    "stiction_ff_deg",
 ]
 
 
@@ -78,7 +99,7 @@ class RunLogger:
             )
         }
 
-    def log(self, row: Dict[str, float | int]) -> None:
+    def log(self, row: Dict[str, float | int | str]) -> None:
         self._writer.writerow(row)
         for k in self._samples:
             val = row.get(k, -1.0)

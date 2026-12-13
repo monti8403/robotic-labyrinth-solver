@@ -71,19 +71,19 @@ def open_camera(cfg: SystemConfig, camera_override: Optional[int] = None) -> cv2
             )
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, cfg.camera.width)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, cfg.camera.height)
-        if attempt == 0:
-            cap.set(cv2.CAP_PROP_FPS, cfg.camera.fps)
         if not cfg.camera.auto_exposure:
             cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)
             cap.set(cv2.CAP_PROP_EXPOSURE, cfg.camera.exposure)
-        ok, frame = cap.read()
-        if ok and frame is not None and float(frame.mean()) >= 1.0:
-            return cap
+        for _ in range(5):
+            ok, frame = cap.read()
+            if ok and frame is not None and float(frame.mean()) >= 1.0:
+                return cap
+            time.sleep(0.05)
         last_cap = cap
         if attempt == 0:
-            print("[WARN] Camera returned black warm-up frame; reopening DirectShow stream...")
+            print("[WARN] Camera returned black warm-up frames; reopening DirectShow stream...")
             cap.release()
-            time.sleep(0.25)
+            time.sleep(0.5)
     assert last_cap is not None
     return last_cap
 
@@ -989,6 +989,8 @@ def main() -> None:
         # Smart Maze Auto-Replan: rescue ball if it overshoots off-path (>25 mm) OR is separated from
         # the active path by a wall (has_path_los=False, e.g. dead-end pocket) for 1.2 s.
         # Never wipe the integral while the ball has clean LOS on-path overcoming static friction.
+        replan_event = 0
+        wall_blocked = False
         if (
             pwm_active
             and control_active
@@ -999,7 +1001,6 @@ def main() -> None:
             and maze_map is not None
             and tracker_has_target
         ):
-            wall_blocked = False
             if use_carrot_now:
                 seg_dist = carrot.cross_track_err_mm if carrot._initialized else 0.0
                 wall_blocked = carrot._initialized and (not carrot.has_path_los)
@@ -1024,6 +1025,7 @@ def main() -> None:
                 last_auto_replan_t = t4
                 offpath_since_t = None
                 plan_gen += 1
+                replan_event = 1
                 pid.reset(reset_backlash=False)
                 _launch_astar_async(plan_gen, maze_map, (fx, fy), goal_mm, rect.copy())
                 reason = "wall-blocked" if wall_blocked else f"off-path {seg_dist:.0f} mm"
@@ -1111,6 +1113,8 @@ def main() -> None:
         queue_ms = max(0.0, (t1 - captured.t_end) * 1000.0)
         frame_to_cmd_ms = max(0.0, (t6 - captured.t_end) * 1000.0)
         total_pc_ms = max(0.0, (t6 - captured.t_start) * 1000.0)
+        goal_reached_now = carrot.goal_reached if use_carrot_now else wp_mgr.goal_reached
+        has_path_los_now = carrot.has_path_los if use_carrot_now else (not wall_blocked)
         logger.log(
             {
                 "t_s": round(captured.t_start - t_start, 4),
@@ -1139,6 +1143,30 @@ def main() -> None:
                 "roll_cmd_deg": round(roll_cmd, 2),
                 "pitch_cmd_deg": round(pitch_cmd, 2),
                 "failsafe": failsafe,
+                "controller_mode": cfg.control.controller_mode,
+                "use_carrot": int(use_carrot_now),
+                "kp": round(cfg.control.kp, 5),
+                "ki": round(cfg.control.ki, 5),
+                "kd": round(cfg.control.kd, 5),
+                "integral_limit": round(cfg.control.integral_limit, 2),
+                "backlash_roll_deg": round(cfg.control.backlash_roll_deg, 3),
+                "backlash_pitch_deg": round(cfg.control.backlash_pitch_deg, 3),
+                "backlash_hysteresis_deg": round(cfg.control.backlash_hysteresis_deg, 3),
+                "backlash_ramp_deg": 0.0
+                if cfg.control.controller_mode == "classic_pid"
+                else round(cfg.control.backlash_ramp_deg, 3),
+                "cascade_v_max_mm_s": round(cfg.control.cascade_v_max_mm_s, 2),
+                "lookahead_mm": round(cfg.planner.lookahead_mm, 2),
+                "goal_reached": int(goal_reached_now),
+                "has_path_los": int(has_path_los_now),
+                "replan_event": int(replan_event),
+                "goal_x_mm": round(goal_mm[0], 2) if goal_mm is not None else -1.0,
+                "goal_y_mm": round(goal_mm[1], 2) if goal_mm is not None else -1.0,
+                "roll_trim_deg": round(cfg.control.roll_trim_deg, 3),
+                "pitch_trim_deg": round(cfg.control.pitch_trim_deg, 3),
+                "stiction_ff_deg": round(cfg.control.stiction_ff_deg, 3)
+                if cfg.control.controller_mode == "cascade_vel"
+                else 0.0,
             }
         )
 

@@ -171,6 +171,9 @@ def test_paper_maze_red_cyan_black_and_trim() -> None:
         assert legacy_cfg.control.roll_trim_deg == 0.0
 
     # 2) Paper maze synthetic scene: white paper, 4 red markers, cyan walls, black 14 mm ball (208x197 mm)
+    cfg.board.board_width_mm = 208.0
+    cfg.board.board_height_mm = 197.0
+    cfg.maze.close_outer_border = False
     cfg.ball_hsv.h_low, cfg.ball_hsv.h_high = 0, 180
     cfg.ball_hsv.s_low, cfg.ball_hsv.s_high = 0, 232
     cfg.ball_hsv.v_low, cfg.ball_hsv.v_high = 0, 66
@@ -746,7 +749,131 @@ def test_smooth_ramp_pid_and_cascade_velocity() -> None:
     # Overspeed (v=80 mm/s) -> actively brakes even with positive 120 mm position error!
     out_brake = pid.update((180.0, 100.0), (60.0, 100.0), (80.0, 0.0), 0.05)
     assert out_brake.ux_deg < -0.5, f"Cascade Vel must brake overspeed, got ux={out_brake.ux_deg}"
-    print("[PASS] Smooth-Ramp PID (C1+C2) & Cascade Velocity controller (v_max cap & braking) verified")
+
+    # 4) Stribeck static-friction feedforward boosts standstill breakaway, vanishes once rolling,
+    #    stays 0 inside goal deadband, and bleeds stale breakaway integral cleanly!
+    cfg.control.stiction_ff_deg = 1.2
+    cfg.control.integral_deadband_mm = 5.0
+    pid.sync_from_config()
+    pid.reset()
+    out_still = pid.update((140.0, 100.0), (100.0, 100.0), (0.0, 0.0), 0.05)
+    assert out_still.ux_deg > 2.2, f"Expected Stribeck breakaway boost at v=0, got {out_still.ux_deg}"
+    pid.reset()
+    out_hold = pid.update((104.0, 100.0), (100.0, 100.0), (0.0, 0.0), 0.05)
+    assert out_hold.ux_deg < 0.25, f"Stribeck FF must stay 0 inside deadband, got {out_hold.ux_deg}"
+    pid.reset()
+    out_roll = pid.update((180.0, 100.0), (60.0, 100.0), (45.0, 0.0), 0.05)
+    assert abs(out_roll.ux_deg) < 1e-6, f"Stribeck FF must vanish once rolling at v_max, got {out_roll.ux_deg}"
+    pid.reset()
+    for _ in range(30):
+        pid.update((140.0, 100.0), (100.0, 100.0), (0.0, 0.0), 0.05)
+    vint_stall = pid._vel_int_x
+    assert vint_stall > 40.0
+    for _ in range(8):
+        pid.update((140.0, 100.0), (100.0, 100.0), (30.0, 0.0), 0.05)
+    assert pid._vel_int_x < vint_stall * 0.55, f"Expected breakaway integral decay: {vint_stall} -> {pid._vel_int_x}"
+    print("[PASS] Smooth-Ramp PID (C1+C2) & Cascade Velocity (+ Stribeck FF) verified")
+
+
+def test_logger_self_describing_metadata() -> None:
+    """Verify Enrico Instruction 0: self-describing CSV columns write, read back, and remain
+    compatible with docs/review_20261213_csv_metrics.py (np.genfromtxt)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        logger = RunLogger(tmp, prefix="test_meta")
+        required_new = (
+            "controller_mode",
+            "use_carrot",
+            "kp",
+            "ki",
+            "kd",
+            "integral_limit",
+            "backlash_roll_deg",
+            "backlash_pitch_deg",
+            "backlash_hysteresis_deg",
+            "backlash_ramp_deg",
+            "cascade_v_max_mm_s",
+            "lookahead_mm",
+            "goal_reached",
+            "has_path_los",
+            "replan_event",
+            "goal_x_mm",
+            "goal_y_mm",
+            "roll_trim_deg",
+            "pitch_trim_deg",
+        )
+        for col in required_new:
+            assert col in CSV_COLUMNS, f"Missing self-describing column: {col}"
+
+        row1 = {col: 0.0 for col in CSV_COLUMNS}
+        row1.update(
+            {
+                "t_s": 0.05,
+                "dt_ms": 50.0,
+                "ball_found": 1,
+                "x_filt_mm": 40.0,
+                "y_filt_mm": 170.0,
+                "wp_idx": 12,
+                "wp_x_mm": 60.0,
+                "wp_y_mm": 150.0,
+                "roll_cmd_deg": 1.2,
+                "pitch_cmd_deg": 0.6,
+                "failsafe": 0,
+                "controller_mode": "classic_pid",
+                "use_carrot": 1,
+                "kp": 0.025,
+                "ki": 0.008,
+                "kd": 0.025,
+                "integral_limit": 200.0,
+                "backlash_roll_deg": 3.0,
+                "backlash_pitch_deg": 3.1,
+                "backlash_hysteresis_deg": 0.5,
+                "backlash_ramp_deg": 0.0,
+                "cascade_v_max_mm_s": 45.0,
+                "lookahead_mm": 32.0,
+                "goal_reached": 0,
+                "has_path_los": 1,
+                "replan_event": 0,
+                "goal_x_mm": 90.0,
+                "goal_y_mm": 102.0,
+                "roll_trim_deg": 1.18,
+                "pitch_trim_deg": 0.63,
+            }
+        )
+        row2 = dict(row1)
+        row2.update(
+            {
+                "t_s": 0.10,
+                "controller_mode": "cascade_vel",
+                "kp": 0.015,
+                "ki": 0.006,
+                "kd": 0.012,
+                "integral_limit": 350.0,
+                "backlash_ramp_deg": 3.0,
+                "goal_reached": 1,
+                "has_path_los": 0,
+                "replan_event": 1,
+            }
+        )
+        logger.log(row1)
+        logger.log(row2)
+        logger.close_and_summarize()
+
+        with logger.csv_path.open("r", encoding="utf-8") as fp:
+            rows = list(csv.DictReader(fp))
+        assert len(rows) == 2
+        assert rows[0]["controller_mode"] == "classic_pid"
+        assert rows[1]["controller_mode"] == "cascade_vel"
+        assert rows[0]["replan_event"] == "0" and rows[1]["replan_event"] == "1"
+        assert rows[0]["goal_reached"] == "0" and rows[1]["goal_reached"] == "1"
+        assert rows[0]["has_path_los"] == "1" and rows[1]["has_path_los"] == "0"
+        assert abs(float(rows[1]["integral_limit"]) - 350.0) < 1e-6
+        assert abs(float(rows[1]["goal_x_mm"]) - 90.0) < 1e-6
+
+        # Cross-check compatibility with Enrico's numpy CSV metrics parser
+        arr = np.genfromtxt(str(logger.csv_path), delimiter=",", names=True)
+        assert arr.shape == (2,)
+        assert float(arr["wp_x_mm"][0]) == 60.0 and float(arr["integral_limit"][1]) == 350.0
+    print("[PASS] RunLogger self-describing metadata columns (live switch & numpy metrics compat) verified")
 
 
 if __name__ == "__main__":
@@ -768,4 +895,5 @@ if __name__ == "__main__":
     test_speckle_filter_and_segment_distance()
     test_carrot_tracker_and_backlash_hysteresis()
     test_smooth_ramp_pid_and_cascade_velocity()
+    test_logger_self_describing_metadata()
     print("\nALL UNIT TESTS PASSED.")

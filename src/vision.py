@@ -420,6 +420,14 @@ class VisionPipeline:
                     cleaned[labels == lbl] = 255
             walls_bin = cleaned
 
+        # Optionally reinforce the 3 px outer perimeter when corner markers sit directly on the outer walls
+        # (adaptiveThreshold border replication otherwise drops the physical outer wall at x/y = 0 or W/H-1)
+        if self.cfg.maze.close_outer_border:
+            walls_bin[:3, :] = 255
+            walls_bin[-3:, :] = 255
+            walls_bin[:, :3] = 255
+            walls_bin[:, -3:] = 255
+
         # Full-resolution morphological inflation by R_ball + safety_margin
         inflate_mm = self.cfg.maze.ball_radius_mm + self.cfg.maze.safety_margin_mm
         radius_px = max(1, int(round(inflate_mm * self.cfg.board.px_per_mm)))
