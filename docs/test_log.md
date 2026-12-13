@@ -161,6 +161,17 @@ Cross-checked Enrico's final MATLAB/Python Step 5 bench study (`origin/exp/2026-
 
 ---
 
+## Session 6 — 2026-12-13 (Post-Shimming Phone Backlash/Trim/Gain Characterization & Real Ball Radius)
+Merged Enrico's `exp/2026-12-13-phone-backlash` (`7efbc1e`: real caliper ball radius `maze.ball_radius_mm = 10.05`, Ø `20.1 mm`, `4.35 g` → `1.02 g/cm³` solid sphere confirming $K_g = 5/7\,g$; plus `tools/measure_backlash_phone.py`). Hardened `tools/measure_backlash_phone.py` for iPhone Wi-Fi power-save latency (`~820 ms` single-request spikes observed on `http://192.168.1.134`): added 5-attempt HTTP retry (`timeout=3.0 s`) and a thread-safe `50 ms` ESP32 watchdog keepalive thread so slow Wi-Fi packets never abort the sweep or trigger ESP32 `WD`.
+
+- **Phone Accelerometer Staircase Measurement (`phyphox` *Acceleration with g*, iPhone `http://192.168.1.134`, `COM7`, `--span 3.0 --step 0.1 --settle 0.4 --sample 0.3`, 183 steps/axis, 180° phone-flip bias removal: `bias x/y = +0.52° / +1.57°`):**
+  - **Roll:** `backlash_roll_deg = 2.24°` (down `-30%` from `~3.2°`), gravity-level center `roll_trim_deg = +1.18°` (was `+1.85°`), tilt gain **`1.23`**, max stick-slip step **`0.59°`** (phone axis `x`, sign `-1`).
+  - **Pitch:** `backlash_pitch_deg = 3.10°` (was `2.80°`), gravity-level center `pitch_trim_deg = +0.63°` (was `+0.28°`), tilt gain **`1.16`**, max stick-slip step **`0.51°`** (phone axis `y`, sign `+1`).
+  - **Archived data & hysteresis plot:** [`docs/bench_data/backlash_phone_20261213_113254.csv`](./bench_data/backlash_phone_20261213_113254.csv) and [`docs/bench_data/backlash_phone_20261213_113254.png`](./bench_data/backlash_phone_20261213_113254.png).
+  - **Updated `config/system_config.json`:** `roll_trim_deg = 1.18`, `pitch_trim_deg = 0.63`, `backlash_roll_deg = 2.24`, `backlash_pitch_deg = 3.10`, `maze.ball_radius_mm = 10.05`. *(Note: the ~170–220 g iPhone load can slightly amplify MG945 stick-slip and offset trim if off-center — verify zero-ball level trim and M3 `--open-plate` behavior next.)*
+
+---
+
 ## Procedure — Total Command-to-Vision Delay (Tilt-Step Test, `tools/test_step_latency.py`)
 *Added 2026-12-05 by Krystian Adrian Maron (`feat/validation-step-latency`). **Measured 2026-12-07** on `COM7` + `Camera 1` (`36/40` valid detections, `0` invalid, `4` timeouts; overall **median `109.0 ms`**, **mean `118.3 ms`**, std `63.0 ms`, min `63.3 ms`, p95 `195.8 ms`, max `431.6 ms`).*
 

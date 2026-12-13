@@ -25,7 +25,9 @@ import csv
 import json
 import math
 import sys
+import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -46,8 +48,15 @@ class Phone:
         self.base = base_url.rstrip("/")
 
     def _get(self, query: str) -> dict:
-        with urllib.request.urlopen(f"{self.base}/{query}", timeout=1.5) as r:
-            return json.load(r)
+        last_err: Exception | None = None
+        for attempt in range(5):
+            try:
+                with urllib.request.urlopen(f"{self.base}/{query}", timeout=3.0) as r:
+                    return json.load(r)
+            except (TimeoutError, urllib.error.URLError, OSError) as exc:
+                last_err = exc
+                time.sleep(0.15 * (attempt + 1))
+        raise RuntimeError(f"phyphox request failed after 5 attempts ({query}): {last_err}") from last_err
 
     def start(self) -> None:
         self._get("control?cmd=clear")
@@ -147,12 +156,22 @@ def run_bench(args: argparse.Namespace) -> int:
         return 1
 
     cmd = dict(trim)
+    cmd_lock = threading.Lock()
+    stop_keepalive = threading.Event()
+    keepalive_thread: threading.Thread | None = None
 
-    def hold(seconds: float) -> None:  # keep refreshing T to stay inside the 500 ms watchdog
-        t_end = time.perf_counter() + seconds
-        while time.perf_counter() < t_end:
+    def _keepalive_loop() -> None:
+        while not stop_keepalive.wait(0.05):
+            with cmd_lock:
+                act.send_tilt(cmd["roll"], cmd["pitch"])
+
+    def set_cmd(**updates: float) -> None:
+        with cmd_lock:
+            cmd.update(updates)
             act.send_tilt(cmd["roll"], cmd["pitch"])
-            time.sleep(0.05)
+
+    def hold(seconds: float) -> None:  # keepalive thread refreshes T every 50 ms even across slow Wi-Fi calls
+        time.sleep(seconds)
 
     def measure() -> np.ndarray:
         hold(args.settle)
@@ -162,7 +181,7 @@ def run_bench(args: argparse.Namespace) -> int:
 
     def approach_trim() -> None:  # always from below, so both flip readings sit on the same side of the play
         for d in (-1.0, -0.5, 0.0):
-            cmd.update(roll=trim["roll"] + d, pitch=trim["pitch"] + d)
+            set_cmd(roll=trim["roll"] + d, pitch=trim["pitch"] + d)
             hold(0.6)
 
     rows: list[dict] = []
@@ -170,6 +189,8 @@ def run_bench(args: argparse.Namespace) -> int:
         if not act.enable():
             print("[ERROR] no 'OK A' from ESP32.")
             return 1
+        keepalive_thread = threading.Thread(target=_keepalive_loop, daemon=True)
+        keepalive_thread.start()
         approach_trim()
         a = measure()
         input("\n>>> Rotate the phone 180 deg IN PLACE (same spot, screen up), hands off, then press Enter...")
@@ -180,22 +201,25 @@ def run_bench(args: argparse.Namespace) -> int:
         input(">>> Rotate the phone back to its first orientation, hands off, then press Enter...")
 
         for axis in AXES if args.axis == "both" else (args.axis,):
-            cmd.update(trim)
+            set_cmd(**trim)
             seq = staircase(trim[axis], args.span, args.step)
             print(f"[{axis.upper()}] {len(seq)} steps, ~{len(seq) * (args.settle + args.sample + 0.1):.0f} s")
-            cmd[axis] = seq[0][1] - 0.5  # pre-load the play from below
+            set_cmd(**{axis: seq[0][1] - 0.5})  # pre-load the play from below
             hold(0.8)
             for i, (br, c) in enumerate(seq):
-                cmd[axis] = c
+                set_cmd(**{axis: c})
                 ph = measure()
                 rows.append({"axis": axis, "branch": br, "cmd": c, "phx": float(ph[0]), "phy": float(ph[1])})
                 if i % 10 == 0:
                     print(f"  {br:4s} cmd={c:+.2f}  phone x/y={ph[0]:+.2f}/{ph[1]:+.2f}")
-            cmd.update(trim)
+            set_cmd(**trim)
             hold(0.8)
     except KeyboardInterrupt:
         print("\n[INTERRUPTED] stopping PWM.")
     finally:
+        stop_keepalive.set()
+        if keepalive_thread is not None:
+            keepalive_thread.join(timeout=1.0)
         act.stop()
         act.close()
 
