@@ -311,3 +311,25 @@ Enrico confirmed both completed legs ran without touching the ball or board. The
 - First active write at 19.7026 s. The target changed to (152.24, 110.44) mm at 22.1036 s. First goal flag at 94.6139 s, 72.51 s after selection. Enrico confirmed autonomous completion. There were two replans, zero missing detections, zero failsafe flags and zero ±6° commands from arm to arrival. Boost was selected on 477 of 1,531 frames.
 - First 4 mm of net movement took 12.13 s from arming. Boost was selected for 3.33 s. Fourteen samples reached 5 mm/s while still within 1 mm of the initial position. At 54% progress the ball remained within 1 mm of (175.44, 146.32) mm from 68.0701 to 91.6855 s, with the longitudinal command plateauing near 3.7°. The run does not establish a speedup over a matched baseline.
 - Goal hold released at 113.158 s and recovered at 114.0857 s. No boost was selected during goal hold. Count this as one distinct completed route.
+
+## Phone camera latency (iPhone 16, iMuninn 0.4.0) - 2026-12-15
+
+Branch `exp/2026-12-15-phone-webcam`. No servo, no maze. iPhone on USB through the Apple Mobile Device service (`tools/usbmux.py`), camera mode, auto exposure.
+
+**Capture timestamp to decoded frame on the PC** (`tools/phone_camera.py`, N=600 per row, clock error about 1 ms):
+
+| Format | FPS | Median ms | p95 ms | Max ms |
+|---|---|---|---|---|
+| 640x480@60 | 60.0 | 38.1 | 40.3 | 42.3 |
+| 1280x720@60 | 60.1 | 39.3 | 42.2 | 53.6 |
+| 1920x1080@60 | 60.1 | 44.8 | 48.1 | 59.8 |
+| 1920x1080@120 | 119.9 | 44.7 | 61.6 | 80.8 |
+| 1280x720@30 | 30.0 | 47.5 | 51.0 | 393.3 |
+
+Where in the exposure the phone takes the timestamp is not documented.
+
+**Screen to frame** (`tools/measure_flash_latency.py`, 1280x720@60, handheld, 90 Hz laptop display included): median **79.6 ms**, p95 90.9, min 69.8, max 92.1, N=50/50.
+
+**No comparison with `GENERAL WEBCAM` yet.** Its 63.4 ms is one reading from a different tool (`measure_cam_latency.py`). Run `measure_flash_latency.py --camera N` on the same PC and screen. The stopwatch tool gave about 95-127 ms with the phone (5 readable shots of 12, full screen), because its clock only advances after each video redraw.
+
+**Decoder.** On a synthetic 720p stream `imuninn.video.H264Decoder` held back 9 frames; `LowDelayDecoder` holds 0.

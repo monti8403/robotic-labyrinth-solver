@@ -7,6 +7,7 @@ Optical + USB + display latency = (TOP counter ms) - (Captured counter ms).
 
 Usage:
     python tools/measure_cam_latency.py --camera 1
+    python tools/measure_cam_latency.py --phone usb   # iMuninn phone
 """
 
 from __future__ import annotations
@@ -43,10 +44,16 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Optical Camera Latency Probe")
     parser.add_argument("--config", type=str, default=str(DEFAULT_CONFIG_PATH))
     parser.add_argument("--camera", type=int, default=None)
+    parser.add_argument("--phone", default=None, help="iMuninn phone: 'usb' or its address, instead of --camera")
     args = parser.parse_args()
 
     cfg = SystemConfig.load(args.config)
-    cam = ThreadedCamera(open_camera(cfg, args.camera))
+    if args.phone is not None:
+        from tools.phone_camera import PhoneCapture
+
+        cam = ThreadedCamera(PhoneCapture(args.phone))
+    else:
+        cam = ThreadedCamera(open_camera(cfg, args.camera))
 
     out_path = ROOT / "logs" / "cam_latency_probe.png"
     out_path.parent.mkdir(parents=True, exist_ok=True)
