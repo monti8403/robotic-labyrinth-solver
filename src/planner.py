@@ -195,6 +195,10 @@ def plan_centerline_astar(
 class DirectionField:
     """Goal-rooted shortest paths with a soft cost over the first 4 mm of clearance."""
 
+    # Camera height draws the walls up to some mm off. Beyond one ball radius the nearest
+    # free cell could be on the other side of the wall.
+    SNAP_MM = 10.0
+
     def __init__(self, grid: np.ndarray, clearance: np.ndarray, goal: tuple, board_mm: float) -> None:
         self.grid = grid
         self.board_mm = board_mm
@@ -208,6 +212,11 @@ class DirectionField:
         self._path_cell = None
         if root is None:
             return
+        if not self.free(goal):
+            centre = self._centre(root)
+            if math.dist(goal, centre) > self.SNAP_MM:
+                return
+            self.goal = centre
         self.distance[root] = 0.0
         self._length[root] = 0.0
         queue = [(0.0, root)]
@@ -233,6 +242,9 @@ class DirectionField:
 
     def cell(self, pos: tuple) -> tuple[int, int]:
         return math.floor(pos[1] / self.cell_mm), math.floor(pos[0] / self.cell_mm)
+
+    def _centre(self, cell: tuple) -> tuple[float, float]:
+        return (cell[1] + 0.5) * self.cell_mm, (cell[0] + 0.5) * self.cell_mm
 
     def free(self, pos: tuple) -> bool:
         r, c = self.cell(pos)
@@ -262,10 +274,15 @@ class DirectionField:
         """Return (visible point, remaining distance in mm, outgoing unit vector or None)."""
         pos = x, y
         cell = self.cell(pos)
-        if not self.free(pos):
-            cell = _nearest_free_cell(self.grid, *cell, max_radius=3)
         if cell not in self._length:
-            return None
+            if not self._length:
+                return None
+            # The ball is pressed on a wall drawn too thick: steer from the nearest cell with a route.
+            cell = min(self._length, key=lambda c: (c[0] - cell[0]) ** 2 + (c[1] - cell[1]) ** 2)
+            centre = self._centre(cell)
+            if math.dist(pos, centre) > self.SNAP_MM:
+                return None
+            x, y = pos = centre
         if self.visible(pos, self.goal):
             return self.goal, math.dist(pos, self.goal), None
         if cell != self._path_cell:

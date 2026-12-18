@@ -31,10 +31,10 @@ class RelativeController:
         self.cancel("Idle")
         self._start_field = DirectionField(maze.occupancy_grid, maze.edt_mm_grid, start, board_mm)
         self._goal_field = DirectionField(maze.occupancy_grid, maze.edt_mm_grid, goal, board_mm)
-        if (not self._start_field.free(start) or not self._goal_field.free(goal)
-                or self._start_field.aim(*pos) is None or self._goal_field.aim(*start) is None):
+        if self._start_field.aim(*pos) is None or self._goal_field.aim(*start) is None:
             self.message = "Place ball in free space and select a reachable start and goal"
             return False
+        self._start_xy, self._goal_xy = start, goal
         self.field = self._start_field
         self.pid.reset(reset_backlash=False)
         self.pid.backlash_roll.reset(0.0)
@@ -152,11 +152,11 @@ class RelativeController:
                 return self._rock(t, pos, vel, next_axis)
 
         est.track()
-        if self.phase == "To start" and math.dist(raw_pos, self.field.goal) <= GOAL_RADIUS_MM:
+        if self.phase == "To start" and math.dist(raw_pos, self._start_xy) <= GOAL_RADIUS_MM:
             self.phase = "To goal"
             self.field = self._goal_field
             self.pid.abort_unstick()
-        if self.phase == "To goal" and math.dist(raw_pos, self.field.goal) <= GOAL_RADIUS_MM:
+        if self.phase == "To goal" and math.dist(raw_pos, self._goal_xy) <= GOAL_RADIUS_MM:
             self.cancel("Goal reached")
             return self.pid.neutral_tilt()
         aim = self.field.aim(*pos)

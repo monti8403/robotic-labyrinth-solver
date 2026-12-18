@@ -1532,6 +1532,15 @@ def test_relative_level_estimator() -> None:
             est.sent(t, (5.0, 5.0))
         assert before == (tuple(est.level), tuple(est.valid_s)), condition
 
+    along = LevelEstimator(cfg, (0.0, 0.0))
+    walls = np.zeros_like(grid)
+    walls[10:] = 1  # the ball rolls in x on the occupied edge of a horizontal wall
+    along.sent(0.0, (0.0, 0.0))
+    for i in range(100):
+        along.observe(i * dt, (100.0 + 60 * i * dt, 100.0), True, walls, 10.0)
+    x_axis = along.axes.index(0)
+    assert along.valid_s[x_axis] > 0.2 and along.valid_s[1 - x_axis] == 0, along.valid_s
+
     converged = est.valid_s[1]
     est.valid_s[1] = 0.0
     est.track()
@@ -1561,6 +1570,23 @@ def test_relative_field_and_goal() -> None:
         assert target[1] >= 68 and remaining > math.dist(pos, goal), (pos, target, remaining)
         assert turn is not None and field.visible(pos, target)
     assert field.aim(75, 88)[0] == goal
+
+    # Walls drawn 4 mm too thick on every side: touching one must neither stop nor reject a run.
+    thick = cv2.dilate(grid, np.ones((5, 5), np.uint8))
+    thick_edt = cv2.distanceTransform(1 - thick, cv2.DIST_L2, cv2.DIST_MASK_PRECISE) * 2
+    field = DirectionField(thick, thick_edt, goal, 100.0)
+    for pos in ((47.0, 30.0), (44.5, 69.0), (2.5, 50.0), (2.5, 2.5)):
+        assert not field.free(pos), pos
+        target, remaining, _ = field.aim(*pos)
+        assert field.free(target) and remaining > 0, pos
+    assert field.aim(47.0, 30.0)[0][1] > 30, "From the left side the route goes down around the wall"
+    thick_maze = MazeMap(thick, thick, thick, thick_edt, 0.0)
+    near = RelativeController(DecoupledDualPID(SystemConfig().control))
+    assert near.begin(0, (25.0, 30.0), thick_maze, 100, (3.0, 30.0), (97.0, 30.0))
+    closed = np.ones_like(grid)
+    closed[5:20, 5:20] = closed[30:45, 30:45] = 0
+    assert not near.begin(0, (25.0, 25.0), MazeMap(closed, closed, closed, closed * 0.0, 0.0), 100,
+                          (25.0, 25.0), (75.0, 75.0)), "A goal in a separate area stays rejected"
 
     cfg = SystemConfig().control
     cfg.relative_mode = True

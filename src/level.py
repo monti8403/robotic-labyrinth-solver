@@ -7,12 +7,14 @@ import numpy as np
 
 from .config import ControlConfig
 from .control import axes_to_tilt
+from .planner import _nearest_free_cell
 
 GRAVITY_GAIN = 122.3
 ROLLING_FRICTION = 0.18
 FIT_WINDOW_S = 0.22
 FIT_STEP_S = 0.05
 IMPACT_GUARD_S = 0.10
+WALL_WEIGHT = 0.25  # rolling along a wall: informative but noisier on the bench
 
 
 def play_step(previous, command, width):
@@ -58,14 +60,20 @@ class LevelEstimator:
             self._commands.popleft()
         if not found:
             return
-        clear = [True, True]
+        clear = [1.0, 1.0]  # weight of each axis, 0 where a wall blocks it
         if grid is not None:
             c, r = (int(math.floor(p / cell_mm)) for p in pos)
             h, w = grid.shape
-            clear = [
-                0 <= r < h and 0 < c < w - 1 and not (grid[r, c - 1] or grid[r, c] or grid[r, c + 1]),
-                0 <= c < w and 0 < r < h - 1 and not (grid[r - 1, c] or grid[r, c] or grid[r + 1, c]),
-            ]
+            if not (0 < r < h - 1 and 0 < c < w - 1):
+                clear = [0.0, 0.0]
+            elif grid[r, c]:
+                # Touching a wall: only the axis along it still moves freely.
+                cell = _nearest_free_cell(grid, r, c, max_radius=4)
+                clear = [WALL_WEIGHT * (cell is not None and cell[1] == c),
+                         WALL_WEIGHT * (cell is not None and cell[0] == r)]
+            else:
+                clear = [1.0 * (not (grid[r, c - 1] or grid[r, c + 1])),
+                         1.0 * (not (grid[r - 1, c] or grid[r + 1, c]))]
         self._positions.append((t, pos, clear))
         while len(self._positions) > 1 and self._positions[1][0] <= t - FIT_WINDOW_S + 1e-9:
             self._positions.popleft()
@@ -90,12 +98,13 @@ class LevelEstimator:
                 if abs(velocity[axis]) >= 15 and all(p[2][axis] for p in self._positions) else None
                 for i, (axis, sign) in enumerate(zip(self.axes, self.signs))
             ]
-            self._pending.append((centre, dt, samples))
+            weights = [min(p[2][axis] for p in self._positions) for axis in self.axes]
+            self._pending.append((centre, dt, samples, weights))
         while self._pending and centre - self._pending[0][0] >= IMPACT_GUARD_S - 1e-9:
-            _, elapsed, samples = self._pending.popleft()
-            for i, sample in enumerate(samples):
+            _, elapsed, samples, weights = self._pending.popleft()
+            for i, (sample, weight) in enumerate(zip(samples, weights)):
                 if sample is not None:
-                    self._accept(i, sample, elapsed)
+                    self._accept(i, sample, elapsed * weight)
 
     def _accept(self, axis: int, sample: float, dt: float) -> None:
         self.valid_s[axis] += dt

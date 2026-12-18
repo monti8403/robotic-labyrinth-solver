@@ -396,6 +396,8 @@ Bench validation is pending. Verification used simulation, archived captures and
 3. Disarm and shim the base by about 1 degree. Record the measured direction and angle. Repeat five Relative runs from the same placement. Keep the preset, route and speed the same.
 4. Save the run CSVs and record auto-level duration, level and SD, first entry within 14 mm of the goal, peak speed and fraction of time below 5 mm/s. Count timeouts and safety stops as failures. Use **STOP PWM** for a lost ball, a loose wall, or motion outside the intended envelope.
 
+**Fix after runs 190811 and 192721 (offline only so far).** The wall picture at `adaptive_c = 15` shows the walls 2 to 8 mm thick instead of 4 mm, because the camera also sees their side faces. On the map rebuilt from that picture the ball centre was inside the forbidden band for 24% and 37% of the auto-level time, usually by 1 to 2 mm and by up to 7 mm. `DirectionField` now steers from the nearest cell with a route when the ball, start or goal is within 10 mm of it. Arrival is still measured from the selected point. The level estimator also uses motion along a touched wall, at a quarter of the weight.
+
 ### Relative mode bench runs (`COM7`, iPhone `1440x1080@60`, `adaptive_c = 15`, `60 mm/s`)
 
 | Run / CSV (`docs/bench_data/`) | Commit | FPS / Drops / ACK (mean / p95) | Auto-level outcome (`Level R / P`, `SD`) | Travel outcome | Peak speed / `< 5 mm/s` / Sat |
