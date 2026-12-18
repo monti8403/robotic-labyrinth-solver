@@ -14,6 +14,10 @@ ROLLING_FRICTION = 0.18
 FIT_WINDOW_S = 0.22
 FIT_STEP_S = 0.05
 IMPACT_GUARD_S = 0.10
+IMPACT_ACCEL = GRAVITY_GAIN * (6 + 1.5)
+# Calibration: bench runs of 2026-12-18 show the real gain nearer 175, and strong pushes above IMPACT_ACCEL.
+CALIBRATION_GAIN = 175.0
+CALIBRATION_IMPACT_ACCEL = 1700.0
 WALL_WEIGHT = 0.25  # rolling along a wall: informative but noisier on the bench
 
 
@@ -22,8 +26,11 @@ def play_step(previous, command, width):
 
 
 class LevelEstimator:
-    def __init__(self, cfg: ControlConfig, prior: tuple[float, float]) -> None:
+    def __init__(self, cfg: ControlConfig, prior: tuple[float, float], gain: float = GRAVITY_GAIN,
+                 impact_accel: float = IMPACT_ACCEL) -> None:
         self.cfg = cfg
+        self.gain, self.impact_accel = gain, impact_accel
+        self.samples: tuple[list, list] = ([], [])  # (plate, acceleration, direction, weight) per tilt axis
         x = axes_to_tilt(1, 0, cfg.invert_x, cfg.invert_y, cfg.swap_xy)
         y = axes_to_tilt(0, 1, cfg.invert_x, cfg.invert_y, cfg.swap_xy)
         self.axes = tuple(0 if sign else 1 for sign in x)
@@ -86,15 +93,16 @@ class LevelEstimator:
         times = np.fromiter((p[0] - centre for p in self._positions), float)
         basis = np.column_stack((np.ones_like(times), times, times**2 / 2))
         _, velocity, accel = np.linalg.lstsq(basis, [p[1] for p in self._positions], rcond=None)[0]
-        if math.hypot(*accel) > GRAVITY_GAIN * (6 + 1.5):
+        if math.hypot(*accel) > self.impact_accel:
             self._last_impact = centre
             self._pending.clear()
             return
         plate = next((p for when, p in reversed(self._commands) if when <= centre - self.cfg.relative_delay_s), None)
         if plate is not None and centre - self._last_impact > IMPACT_GUARD_S:
             samples = [
-                plate[i] - sign * (accel[axis] + GRAVITY_GAIN * ROLLING_FRICTION
-                                   * math.copysign(1, velocity[axis])) / GRAVITY_GAIN
+                (plate[i] - sign * (accel[axis] + self.gain * ROLLING_FRICTION
+                                    * math.copysign(1, velocity[axis])) / self.gain,
+                 (plate[i], sign * accel[axis], sign * math.copysign(1, velocity[axis])))
                 if abs(velocity[axis]) >= 15 and all(p[2][axis] for p in self._positions) else None
                 for i, (axis, sign) in enumerate(zip(self.axes, self.signs))
             ]
@@ -104,7 +112,8 @@ class LevelEstimator:
             _, elapsed, samples, weights = self._pending.popleft()
             for i, (sample, weight) in enumerate(zip(samples, weights)):
                 if sample is not None:
-                    self._accept(i, sample, elapsed * weight)
+                    self._accept(i, sample[0], elapsed * weight)
+                    self.samples[i].append((*sample[1], weight))
 
     def _accept(self, axis: int, sample: float, dt: float) -> None:
         self.valid_s[axis] += dt
@@ -131,6 +140,27 @@ class LevelEstimator:
 
     def done(self, axis: int) -> bool:
         return self.variance[axis] <= 0.2**2 and self.valid_s[axis] >= 2.5
+
+    def fit(self, axis: int) -> tuple[float, float, float] | None:
+        """Level, gain and level SD from acceleration = gain * (plate - level) - friction * direction."""
+        if len(self.samples[axis]) < 40:  # 2 s of usable motion
+            return None
+        plate, accel, direction, weight = np.array(self.samples[axis]).T
+        model = np.column_stack((plate, -np.ones_like(plate), -direction))
+        w = weight
+        for _ in range(12):  # Huber weights: undetected wall contacts must not pull the level
+            root = np.sqrt(w)
+            coef = np.linalg.lstsq(model * root[:, None], accel * root, rcond=None)[0]
+            error = np.abs(accel - model @ coef)
+            scale = 1.48 * np.median(error) + 1e-9
+            w = weight / np.maximum(1.0, error / (1.3 * scale))
+        gain, offset, _ = coef
+        if gain <= 0:
+            return None
+        # Samples are FIT_STEP_S apart but each spans FIT_WINDOW_S: scale the covariance accordingly.
+        covariance = np.linalg.pinv((model * w[:, None]).T @ model) * scale**2 * FIT_WINDOW_S / FIT_STEP_S
+        gradient = np.array([-offset / gain**2, 1 / gain, 0.0])
+        return offset / gain, gain, math.sqrt(gradient @ covariance @ gradient)
 
     def track(self) -> None:
         """Slow down each axis once it has converged. The other one keeps acquiring."""

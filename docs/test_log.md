@@ -398,6 +398,8 @@ Bench validation is pending. Verification used simulation, archived captures and
 
 **Fix after runs 190811 and 192721 (offline only so far).** The wall picture at `adaptive_c = 15` shows the walls 2 to 8 mm thick instead of 4 mm, because the camera also sees their side faces. On the map rebuilt from that picture the ball centre was inside the forbidden band for 24% and 37% of the auto-level time, usually by 1 to 2 mm and by up to 7 mm. `DirectionField` now steers from the nearest cell with a route when the ball, start or goal is within 10 mm of it. Arrival is still measured from the selected point. The level estimator also uses motion along a touched wall, at a quarter of the weight.
 
+**Calibrate level / Start run (simulation only so far).** **Calibrate level** rocks the ball with 1, 1.5, 2 and 2.5 deg steps and fits level, gain and friction together, instead of assuming 122.3 mm/s2 per degree. It saves the level only if both axes reach an SD of 0.25 deg within 60 s; otherwise the previous level stays. **Start run** drives straight to the start and goal from the saved level, as many times as needed. Calibrate again after moving the base or restarting Studio. **Auto-level** keeps the previous behaviour. Bench acceptance: five calibrations in a row with the base still must agree within 1 deg on each axis.
+
 ### Relative mode bench runs (`COM7`, iPhone `1440x1080@60`, `adaptive_c = 15`, `60 mm/s`)
 
 | Run / CSV (`docs/bench_data/`) | Commit | FPS / Drops / ACK (mean / p95) | Auto-level outcome (`Level R / P`, `SD`) | Travel outcome | Peak speed / `< 5 mm/s` / Sat |

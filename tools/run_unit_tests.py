@@ -1636,6 +1636,64 @@ def test_relative_field_and_goal() -> None:
     print("[PASS] Direction field around a corner and inside inflation, live speed, goal latch, dropout and timeout")
 
 
+def test_level_calibration() -> None:
+    grid = np.zeros((100, 100), np.uint8)
+    grid[[0, -1], :] = grid[:, [0, -1]] = 1
+    edt = cv2.distanceTransform(1 - grid, cv2.DIST_L2, cv2.DIST_MASK_PRECISE) * 2
+    maze, spot, goal = MazeMap(grid, grid, grid, edt, 0.0), (100.0, 100.0), (100.0, 160.0)
+    cfg = SystemConfig().control
+    cfg.relative_mode = True
+    cfg.backlash_roll_deg = cfg.backlash_pitch_deg = 3.0
+    pid = DecoupledDualPID(cfg)
+    rel = RelativeController(pid)
+    assert not rel.begin(0, spot, maze, 200, spot, goal, calibrated=True) and rel.message
+
+    def calibrate(t0, gain, level, stop_s=70.0):
+        assert rel.begin(t0, spot, maze, 200, spot, spot, calibrate=True)
+        pos, vel, plate, t = np.array(spot), np.zeros(2), pid.neutral_tilt(), t0
+        delayed = deque([plate] * 9)
+        signs = rel.estimator.signs
+        while rel.active and t < t0 + stop_s:
+            t += 0.02
+            command = rel.step(t, tuple(pos), tuple(pos), tuple(vel), 0.02)
+            plate = play_step(plate, command, cfg.relative_play_deg)
+            rel.estimator.sent(t, command)
+            delayed.append(plate)
+            tilt = delayed.popleft()
+            push = np.zeros(2)
+            for i, axis in enumerate(rel.estimator.axes):
+                push[axis] = gain * signs[i] * (tilt[i] - level[i])
+            if np.any(vel) or math.hypot(*push) > gain * 0.3:
+                new = vel + 0.02 * (push - gain * 0.18 * np.sign(vel))
+                pos, vel = pos + 0.02 * new, new
+                wall = (pos < 8) | (pos > 192)
+                pos, vel = np.clip(pos, 8, 192), np.where(wall, -0.4 * vel, vel)
+        return t
+
+    level = (1.4, -0.8)
+    end = calibrate(0.0, 175.0, level)
+    assert rel.phase == "Level calibrated" and end < 60, (rel.phase, rel.message)
+    measured, sd, gain = rel.calibration
+    assert np.allclose(measured, level, atol=0.3) and max(sd) <= 0.25, rel.calibration
+    assert pid.neutral_tilt() == measured and all(120 < g < 260 for g in gain)
+
+    saved = rel.calibration
+    for gain, reason in ((0.0, "Calibration failed"), (175.0, "Failsafe")):
+        calibrate(100.0, gain, (-3.0, 3.0), 70.0 if gain == 0 else 4.0)
+        if reason == "Failsafe":
+            assert rel.active
+            rel.step(105.0, spot, spot, (0, 0), 0.02, safe=False)
+        assert rel.phase == reason and rel.calibration == saved and pid.neutral_tilt() == measured
+
+    for t0 in (200.0, 300.0):  # every run starts from the saved level, without rocking
+        pid.relative_level = (5.0, 5.0)
+        assert rel.begin(t0, spot, maze, 200, (40.0, 100.0), goal, calibrated=True)
+        assert rel.phase == "To start" and pid.neutral_tilt() == measured
+        rel.step(t0 + 0.02, (40.0, 100.0), (40.0, 100.0), (0, 0), 0.02)
+        assert rel.phase == "To goal"
+    print("[PASS] Level calibration: unknown gain recovered, failure keeps the old level, runs reuse it")
+
+
 def test_relative_gui_smoke() -> None:
     import tkinter as tk
     from tkinter import ttk
@@ -1695,8 +1753,19 @@ def test_relative_gui_smoke() -> None:
         def actions():
             click("Relative mode")
             yield
+            click("ARM / PAUSE (r)")
+            trim = cfg.control.roll_trim_deg, cfg.control.pitch_trim_deg
+            click("Calibrate level")  # needs no start point
+            yield
+            assert actuator.enabled and actuator.last_cmd != trim
+            click("STOP PWM (d / SPACE)")
+            yield
+            assert not actuator.enabled
             board.canvas.event_generate("<Button-3>", x=board._canvas_w // 2, y=board._canvas_h // 2)
             click("ARM / PAUSE (r)")
+            click("Start run")
+            yield
+            assert actuator.last_cmd == trim, "A run without a calibrated level must not move the plate"
             click("Auto-level")
             yield
             assert actuator.enabled and actuator.last_cmd != (cfg.control.roll_trim_deg, cfg.control.pitch_trim_deg)
@@ -1814,5 +1883,6 @@ if __name__ == "__main__":
     test_default_control_replay("426bb46")
     test_relative_level_estimator()
     test_relative_field_and_goal()
+    test_level_calibration()
     test_relative_gui_smoke()
     print("\nALL UNIT TESTS PASSED.")

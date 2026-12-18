@@ -843,20 +843,22 @@ def main() -> None:
         pid.reset()
         _invalidate_maze_and_plan()
 
-    def start_auto_level() -> None:
+    def start_relative(toast: str, *, calibrate: bool = False, calibrated: bool = False) -> None:
         nonlocal control_active
         if not cfg.control.relative_mode or not pwm_active or not last_ball_found or last_failsafe or maze_map is None:
             _solver_toast("Enable Relative mode, arm PWM and place the ball in the open area", "amber")
             return
-        start = cfg.control.relative_start_xy_mm
+        ball = (last_fx, last_fy)
+        start = ball if calibrate else cfg.control.relative_start_xy_mm
         if start is None:
             _solver_toast("Right-click the board to set the start", "amber")
             return
         cancel_relative()
-        if relative.begin(last_capture_started, (last_fx, last_fy), maze_map, cfg.board.width_mm,
-                          tuple(start), goal_mm, last_sent_command):
+        if relative.begin(last_capture_started, ball, maze_map, cfg.board.width_mm,
+                          tuple(start), ball if calibrate else goal_mm, last_sent_command,
+                          calibrate=calibrate, calibrated=calibrated):
             control_active = True
-            _solver_toast("AUTO-LEVEL STARTED", "green")
+            _solver_toast(toast, "green")
         else:
             _solver_toast(relative.message, "amber")
 
@@ -880,7 +882,12 @@ def main() -> None:
     make_checkbutton(ctrl_card.body, "Relative mode", relative_var, toggle_relative).pack(fill=tk.X)
     rel_row = tk.Frame(ctrl_card.body, bg=THEME["card"])
     rel_row.pack(fill=tk.X)
-    make_button(rel_row, "Auto-level", start_auto_level).pack(side=tk.LEFT)
+    make_button(rel_row, "Calibrate level",
+                lambda: start_relative("CALIBRATING LEVEL", calibrate=True)).pack(side=tk.LEFT)
+    make_button(rel_row, "Start run", lambda: start_relative("RUN STARTED", calibrated=True)).pack(side=tk.LEFT)
+    make_button(rel_row, "Auto-level", lambda: start_relative("AUTO-LEVEL STARTED")).pack(side=tk.LEFT)
+    rel_row = tk.Frame(ctrl_card.body, bg=THEME["card"])
+    rel_row.pack(fill=tk.X)
     tk.Label(rel_row, text="Speed (mm/s)", bg=THEME["card"], fg=THEME["fg"]).pack(side=tk.LEFT)
     tk.Entry(rel_row, textvariable=relative_speed_var, width=6).pack(side=tk.LEFT)
     relative_speed_var.trace_add("write", apply_relative_speed)
@@ -1455,6 +1462,11 @@ def main() -> None:
                         _solver_toast(relative.message, "amber", 5.0)
                     elif relative.phase == "Goal reached":
                         _solver_toast("GOAL REACHED", "green", 3.5)
+                    elif relative.phase == "Level calibrated":
+                        level, sd, gain = relative.calibration
+                        _solver_toast(f"LEVEL SAVED {tilt_text(level)} | press Start run", "green", 5.0)
+                        print(f"[INFO] Level calibrated in {relative.acquire_time:.1f} s: roll/pitch {tilt_text(level)}, "
+                              f"SD {tilt_text(sd)}, gain {gain[0]:.0f}/{gain[1]:.0f} mm/s2 per deg.")
             active_wp = relative.aim_xy
         elif det.found and active_wp is not None:
             if use_carrot_now:
