@@ -1036,6 +1036,9 @@ def main() -> None:
         nonlocal seq_counter, in_flight_seq, last_uart_send_t
         if not pwm_active:
             return False
+        min_interval_s = max(0.0, float(getattr(cfg.actuator, "uart_min_interval_ms", 0.0))) / 1000.0
+        if not urgent and min_interval_s > 0.0 and last_uart_send_t > 0.0 and (now - last_uart_send_t) < min_interval_s:
+            return False
         use_pacing = isinstance(actuator, EnricoESP32Actuator) and cfg.actuator.use_seq_ack
         if use_pacing and not urgent and in_flight_seq is not None and now - last_uart_send_t < UART_INFLIGHT_TIMEOUT_S:
             return False

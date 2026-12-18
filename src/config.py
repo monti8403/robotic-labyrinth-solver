@@ -165,6 +165,7 @@ class ControlConfig:
     unstick_max_failures: int = 0  # 0 = unlimited; >0 stops pulses at same spot (safety)
     overspeed_brake_mm_s: float = 140.0
     goal_park_speed_mm_s: float = 25.0
+    path_frame_corner_brake: bool = False
 
     def __post_init__(self) -> None:
         if not self.unstick_amplitudes_deg or not all(
@@ -190,6 +191,7 @@ class ActuatorConfig:
     port: str = "COM3"
     baud: int = 115200
     use_seq_ack: bool = True
+    uart_min_interval_ms: float = 0.0
 
 
 @dataclass

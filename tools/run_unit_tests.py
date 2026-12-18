@@ -1485,6 +1485,34 @@ def test_integration_safety_and_bigball_preset() -> None:
     print("[PASS] Integration safety LIMIT_STOP, u_cross standstill freeze, overspeed brake & presets verified")
 
 
+def test_path_frame_corner_brake_and_sunday_preset() -> None:
+    cfg = SystemConfig().control
+    cfg.controller_mode = "cascade_vel"
+    cfg.path_frame_control = True
+    cfg.unstick_pulses = False
+    cfg.kp, cfg.ki, cfg.kd = 0.015, 0.006, 0.012
+    cfg.cascade_v_max_mm_s = 42.0
+    cfg.rolling_ff_deg = 0.4
+
+    cfg.path_frame_corner_brake = False
+    pid_new = DecoupledDualPID(cfg)
+    out_new = pid_new.update((132.0, 50.0), (100.0, 50.0), (35.0, 0.0), 0.02, (1.0, 0.0), 100.0, False)
+    assert out_new.u_along_deg == 0.0
+
+    cfg.path_frame_corner_brake = True
+    pid_sunday = DecoupledDualPID(cfg)
+    out_sunday = pid_sunday.update((132.0, 50.0), (100.0, 50.0), (35.0, 0.0), 0.02, (1.0, 0.0), 100.0, False)
+    assert out_sunday.u_along_deg < 0.0, f"Expected active corner braking, got {out_sunday.u_along_deg}"
+
+    sunday_cfg = SystemConfig.load(ROOT / "config" / "phone_sunday_pfv2.json")
+    assert sunday_cfg.camera.source == "phone_usb"
+    assert sunday_cfg.filter.mode == "ema"
+    assert sunday_cfg.control.unstick_pulses is False
+    assert sunday_cfg.control.path_frame_corner_brake is True
+    assert math.isclose(sunday_cfg.actuator.uart_min_interval_ms, 45.0)
+    print("[PASS] Sunday Path-Frame v2 corner braking & phone_sunday_pfv2.json verified")
+
+
 if __name__ == "__main__":
     test_closed_form_ik()
     test_synthetic_vision_and_planner()
@@ -1517,4 +1545,5 @@ if __name__ == "__main__":
     test_unstick_pulses()
     test_unstick_ball_simulation()
     test_integration_safety_and_bigball_preset()
+    test_path_frame_corner_brake_and_sunday_preset()
     print("\nALL UNIT TESTS PASSED.")

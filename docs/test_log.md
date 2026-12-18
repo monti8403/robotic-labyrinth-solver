@@ -383,3 +383,31 @@ Branch `feat/iphone-studio-integration` (`config/phone_config.json`, `stabilizat
    - **60 Hz UART collisions with ESP32 `e0r2` 50 Hz `ledc_update_duty()`:** `ACK` RTT rose `4×` from **`4.8 ms` mean / `5.9 ms` p95** (`20.4 Hz` webcam, `182041`) to **`18.1–22.4 ms` mean / `35.3–42.9 ms` p95** (`59 Hz` iPhone, `30.7 Hz` irregular `cmd_sent`).
    - **~10% mechanical tilt gain drop:** `roll 1.23 → 1.09`, `pitch 1.16 → 1.10`.
    - **Recommended next bench check:** Test restoring `84c3ca7` (`Path-Frame v2` with `0.7·Vmax` active corner braking, no `unstick_pulses`, zero-ball `HOLD` trim) paired with real `backlash_roll = 2.26°` and ~20–25 Hz UART send pacing.
+
+---
+
+## Dec 18 Late Evening — Sunday PFv2 on iPhone & Trim A/B Test (`1.45/0.75` vs `0.48/0.63`)
+
+Implemented opt-in `ControlConfig.path_frame_corner_brake` (exact `84c3ca7` Path-Frame v2 `0.7·Vmax` active corner braking, no `3×` stall boost, no `180 ms` coast) and `ActuatorConfig.uart_min_interval_ms` (`45.0 ms` ≈ `21–22 Hz` UART TX pacing while keeping iPhone capture/vision at `60 Hz`), leaving frozen `config/system_config.json` and `config/phone_config.json` untouched. Dedicated presets: `config/phone_sunday_pfv2.json` (`0.48/0.63`) and `config/phone_sunday_pfv2_trim145_075.json` (`1.45/0.75`), both with `EMA 4.5 Hz`, `adaptive_c = 15`, `edt_weight = 3.0`, `cross_deadband_mm = 4.0`, `backlash = 3.0°/3.0°`, `unstick_pulses = false`, `uart_min_interval_ms = 45.0`.
+
+1. **Sunday PFv2 on iPhone (`183307`, `trim = 0.48 / 0.63`, `goal = [196, 196]`):** [`closedloop_enrico_20261218_183307.csv`](./bench_data/closedloop_enrico_20261218_183307.csv) (`N = 9,139`, `153.3 s`, `59.58 Hz`, `0.00%` drops, `0` sat, `0` failsafe).
+   - `ACK RTT` dropped from `18.1–22.4 ms` to **`9.13 ms` mean / `15.14 ms` p95** (`21.2 Hz` `cmd_sent`); active corner braking restored to **`21.9%`** (vs `5.5%` in `181112`); backlash flips cut to **`0.68/s`** (vs `1.28/s` in `171231`).
+   - Reached `(143.4, 44.8) mm` by `42 s`, broke away at `49.5 s` (`u_along = +2.67°`), ping-ponged in the upper corridor (`x = 50..119`, `y ≈ 10.4 mm`, peak `185.4 mm/s`), then remained stationary at `(69.8, 10.4) mm` from `71.4–153 s` despite saturated `u_along = +3.76°` (`cmd = +3.70° / -4.18°`).
+
+2. **Controlled Trim A/B Test (same branch `feat/final-integration-kalman-unstick`, same PFv2 setup, same upper-right corridor goal `≈ [151–156, 14–18] mm`):**
+
+| Metric | **Block A — `1.45 / 0.75`**<br>[`184645.csv`](./bench_data/closedloop_enrico_20261218_184645.csv) | **Block B — `0.48 / 0.63`**<br>[`185224.csv`](./bench_data/closedloop_enrico_20261218_185224.csv) |
+| :--- | :--- | :--- |
+| Rows / Duration / FPS | `15,464` / `266.5 s` / `58.00 Hz` | `10,127` / `171.1 s` / `59.15 Hz` |
+| Drops / Failsafes | `0.38%` / `0` | `0.09%` / `0` |
+| `ACK RTT` (mean / p95 / max) | `9.88 / 16.42 / 33.27 ms` | `9.37 / 15.63 / 34.01 ms` |
+| Goal reached events (`min d`) | **`4`** (`2.0 mm`) | `0` (`28.5 mm`) |
+| Max `(x, y)` reached | **`(208.1, 108.8) mm`** | `(123.1, 24.7) mm` |
+| Replans | **`5`** | `18` (`17` identical at `(122.4, 10.0)`) |
+| Stalled (`< 5 mm/s`) / max | `83.4%` / `60.51 s` | `95.0%` / `62.06 s` |
+| Active brake (`v > 20 & ua < -0.1`) | `21.7%` | `27.7%` |
+| Sat frames / Flips/s | `718` / `0.58/s` | `0` / `0.13/s` |
+| Mean `(roll_ref, pitch_ref)` rolling `10–60 mm/s` | **`(+0.273°, -0.298°)`** (`n = 1,346`) | `(+0.532°, -0.602°)` (`n = 268`) |
+
+- **Verdict:** **`1.45 / 0.75` clearly outperforms `0.48 / 0.63`** — halves residual rolling control effort (`(+0.27°, -0.30°)` vs `(+0.53°, -0.60°)`), reaches the goal (`4` transitions, `min d = 2.0 mm`), and enters the right-side loop (`x = 208.1 mm`), whereas `0.48 / 0.63` never cleared `x = 123.1 mm`.
+- **Additional software bug identified (`src/main.py`):** In Block B at `(122.4, 10.0) mm`, `wall-blocked` auto-replan fired `17` consecutive identical A* replans every `~2.5 s`, resetting Path-Frame state and pinning `u_along` at `0.16–0.43°` for `~70 s`.

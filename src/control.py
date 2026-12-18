@@ -577,6 +577,8 @@ class DecoupledDualPID:
         int_lim = abs(self.cfg.integral_limit)
         db = max(0.0, float(self.cfg.integral_deadband_mm))
 
+        legacy_brake = bool(getattr(self.cfg, "path_frame_corner_brake", False))
+
         # 1) Standstill and breakaway detection
         hold_along_integral = False
         if self.cfg.unstick_pulses:
@@ -584,13 +586,27 @@ class DecoupledDualPID:
             self._stall_pos = None
             if allow_unstick:
                 hold_along_integral = self._update_unstick(pos_xy_mm, (tx, ty), max(0.0, dt_s))
+        elif legacy_brake:
+            self._path_still_s = 0.0
+            self._stall_pos = None
+            self._coast_s = 0.0
+            v_speed = math.hypot(vx, vy)
+            if v_speed < 5.0:
+                self._still_time_s += max(0.0, dt_s)
+                if self._still_time_s >= 1.0:
+                    self._was_stalled = True
+            else:
+                self._still_time_s = 0.0
+            if self._was_stalled and v_along > 15.0:
+                self._vel_int_along = 0.0
+                self._was_stalled = False
         elif 0.0 < dt_s <= 0.25 and math.hypot(vx, vy) < 5.0:
             self._path_still_s += dt_s
             if self.stall_boost:
                 self._stall_pos = pos_xy_mm
         else:
             self.interrupt_standstill()
-        if self._stall_pos is not None and v_along > 20.0:
+        if (not legacy_brake) and self._stall_pos is not None and v_along > 20.0:
             dx, dy = pos_xy_mm[0] - self._stall_pos[0], pos_xy_mm[1] - self._stall_pos[1]
             if dx * tx + dy * ty >= 4.0:
                 self._vel_int_along = 0.0
@@ -599,9 +615,12 @@ class DecoupledDualPID:
         # Compare both samples on the same tangent so a corner alone cannot trigger a rebound.
         prev_along = self._prev_path_velocity[0] * tx + self._prev_path_velocity[1] * ty
         self._prev_path_velocity = (vx, vy)
-        self._coast_s = max(0.0, self._coast_s - max(0.0, dt_s))
-        if 0.0 < dt_s <= 0.10 and prev_along < 0.0 < v_along and v_along - prev_along >= 40.0:
-            self._coast_s = 0.18
+        if legacy_brake:
+            self._coast_s = 0.0
+        else:
+            self._coast_s = max(0.0, self._coast_s - max(0.0, dt_s))
+            if 0.0 < dt_s <= 0.10 and prev_along < 0.0 < v_along and v_along - prev_along >= 40.0:
+                self._coast_s = 0.18
 
         # 2) Keep steering during the coast. The separate 2D goal controller can still brake.
         eff_rolling_ff = rolling_ff if straight_corridor else 0.0
@@ -625,6 +644,12 @@ class DecoupledDualPID:
             u_along = max(0.0, min(lim, self.unstick_amp_deg))
         elif self._coast_s > 0.0:
             u_along = 0.0
+        elif legacy_brake:
+            v_brake_thresh = v_max if straight_corridor else (0.7 * v_max)
+            lo_lim = -lim if v_along > v_brake_thresh else 0.0
+            if lo_lim <= u_unsat <= lim or (u_unsat > lim and ev_along < 0.0) or (u_unsat < lo_lim and ev_along > 0.0):
+                self._vel_int_along = proposed
+            u_along = max(lo_lim, min(lim, eff_rolling_ff + k_vel * ev_along + k_ivel * self._vel_int_along))
         else:
             # No reverse drive up to overspeed_brake_mm_s (preserves backlash & rebound coast);
             # apply gentle capped braking only on runaway breakaway shots.
@@ -652,8 +677,10 @@ class DecoupledDualPID:
                 self._vel_int_cross *= 0.25
             self._prev_ev_cross = ev_cross
             freeze_cross = (
-                bool(self.cfg.unstick_pulses) or int(getattr(self.cfg, "unstick_max_failures", 0)) > 0
-            ) and (math.hypot(vx, vy) < 5.0 or bool(self.unstick_state))
+                (not legacy_brake)
+                and (bool(self.cfg.unstick_pulses) or int(getattr(self.cfg, "unstick_max_failures", 0)) > 0)
+                and (math.hypot(vx, vy) < 5.0 or bool(self.unstick_state))
+            )
             ev_c_int = ev_cross if (abs(e_cross) >= db and not freeze_cross) else 0.0
             prop_c = max(-int_lim, min(int_lim, self._vel_int_cross + ev_c_int * dt_s))
             uc_unsat = k_vel * ev_cross + k_ivel * prop_c
