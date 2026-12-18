@@ -14,6 +14,7 @@ CALIBRATION_AMPLITUDES_DEG = (1.0, 1.5, 2.0, 2.5)
 CALIBRATION_STEP_S = 2.5
 CALIBRATION_SD_DEG = 0.25
 CALIBRATION_GAIN_RANGE = (80.0, 350.0)  # outside this the fit is not a rolling ball
+BASE_MOVED_DEG = 1.0
 
 
 class RelativeController:
@@ -27,7 +28,9 @@ class RelativeController:
         self.v_ref: float | None = None
         self.field: DirectionField | None = None
         self.calibration: tuple[tuple[float, float], tuple[float, float], tuple[float, float]] | None = None
-        self._calibrating = False
+        self.runs_used = 0
+        self._pool: tuple[list, list] = ([], [])  # motion since the last calibration, per tilt axis
+        self._calibrating = self._learning = False
 
     @property
     def active(self) -> bool:
@@ -52,7 +55,8 @@ class RelativeController:
         self.pid.backlash_pitch.reset(0.0)
         if last_sent is None:
             last_sent = self.pid.neutral_tilt()
-        self._calibrating, self._previous_level = calibrate, self.pid.relative_level
+        self._calibrating, self._learning = calibrate, calibrated
+        self._previous_level = self.pid.relative_level
         if calibrated:
             self.pid.relative_level = self.calibration[0]
         self.estimator = (LevelEstimator(self.cfg, self.pid.neutral_tilt(), CALIBRATION_GAIN, CALIBRATION_IMPACT_ACCEL)
@@ -140,6 +144,28 @@ class RelativeController:
         low, high = CALIBRATION_GAIN_RANGE
         return [f is not None and f[2] <= CALIBRATION_SD_DEG and low <= f[1] <= high for f in self._fits]
 
+    def _learn_from_run(self) -> str:
+        """Refit the saved level on all the motion since the calibration, including this completed run."""
+        est, (saved, saved_sd, saved_gain) = self.estimator, self.calibration
+        low, high = CALIBRATION_GAIN_RANGE
+        for axis, name in enumerate(("roll", "pitch")):
+            run = est.fit(axis)
+            if run is not None and low <= run[1] <= high and abs(run[0] - saved[axis]) > BASE_MOVED_DEG + 2 * run[2]:
+                return f"Goal reached, run not learned: {name} differs by {run[0] - saved[axis]:+.1f} deg. " \
+                       "Base moved? Calibrate again"
+        values = []
+        for axis in (0, 1):
+            fit = est.fit(axis, self._pool[axis])
+            values.append(tuple(map(float, fit)) if fit is not None and low <= fit[1] <= high
+                          else (saved[axis], saved_gain[axis], saved_sd[axis]))
+            # ponytail: the pool grows by ~300 samples a run; cap it if sessions reach hundreds of runs.
+            self._pool[axis].extend(est.samples[axis])
+        level, gain, sd = zip(*values)
+        self.calibration = level, sd, gain
+        self.pid.relative_level = level
+        self.runs_used += 1
+        return ""
+
     def _pulse_direction(self, pos: tuple, tx: float, ty: float) -> tuple[float, float]:
         """Every amplitude ahead first, then also backwards and sideways, skipping walls."""
         extra = self.pid.unstick_failures - len(self.cfg.unstick_amplitudes_deg)
@@ -176,6 +202,7 @@ class RelativeController:
                     self.acquire_time = t - self._acquire_start
                     self.acquired_level = self.pid.relative_level = level
                     self._calibrating = False
+                    self._pool, self.runs_used = est.samples, 0
                     self.cancel("Level calibrated")
                 else:
                     missing = " and ".join(name for name, ok in zip(("roll", "pitch"), done) if not ok)
@@ -208,6 +235,8 @@ class RelativeController:
             self.pid.abort_unstick()
         if self.phase == "To goal" and math.dist(raw_pos, self._goal_xy) <= GOAL_RADIUS_MM:
             self.cancel("Goal reached")
+            if self._learning:
+                self.message = self._learn_from_run()
             return self.pid.neutral_tilt()
         aim = self.field.aim(*pos)
         if aim is None:

@@ -141,11 +141,12 @@ class LevelEstimator:
     def done(self, axis: int) -> bool:
         return self.variance[axis] <= 0.2**2 and self.valid_s[axis] >= 2.5
 
-    def fit(self, axis: int) -> tuple[float, float, float] | None:
+    def fit(self, axis: int, earlier: list = ()) -> tuple[float, float, float] | None:
         """Level, gain and level SD from acceleration = gain * (plate - level) - friction * direction."""
-        if len(self.samples[axis]) < 40:  # 2 s of usable motion
+        samples = [*earlier, *self.samples[axis]]
+        if len(samples) < 40:  # 2 s of usable motion
             return None
-        plate, accel, direction, weight = np.array(self.samples[axis]).T
+        plate, accel, direction, weight = np.array(samples).T
         model = np.column_stack((plate, -np.ones_like(plate), -direction))
         w = weight
         for _ in range(12):  # Huber weights: undetected wall contacts must not pull the level

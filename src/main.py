@@ -1460,8 +1460,16 @@ def main() -> None:
                 if relative.phase != relative_phase_before or relative.message and relative.message != solver_toast_text:
                     if relative.message:
                         _solver_toast(relative.message, "amber", 5.0)
+                        if relative.phase != relative_phase_before:
+                            print(f"[WARN] {relative.message}")
                     elif relative.phase == "Goal reached":
-                        _solver_toast("GOAL REACHED", "green", 3.5)
+                        learned = ""
+                        if relative.runs_used:
+                            level, sd, _gain = relative.calibration
+                            learned = f" | level {tilt_text(level)} from {relative.runs_used} runs"
+                            print(f"[INFO] Level learned from {relative.runs_used} runs: roll/pitch {tilt_text(level)}, "
+                                  f"SD {tilt_text(sd)}.")
+                        _solver_toast("GOAL REACHED" + learned, "green", 3.5)
                     elif relative.phase == "Level calibrated":
                         level, sd, gain = relative.calibration
                         _solver_toast(f"LEVEL SAVED {tilt_text(level)} | press Start run", "green", 5.0)

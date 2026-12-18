@@ -1691,7 +1691,29 @@ def test_level_calibration() -> None:
         assert rel.phase == "To start" and pid.neutral_tilt() == measured
         rel.step(t0 + 0.02, (40.0, 100.0), (40.0, 100.0), (0, 0), 0.02)
         assert rel.phase == "To goal"
-    print("[PASS] Level calibration: unknown gain recovered, failure keeps the old level, runs reuse it")
+
+    def finish(t0, level):
+        assert rel.begin(t0, spot, maze, 200, spot, goal, calibrated=True)
+        rng = np.random.default_rng(int(t0))
+        for samples, true in zip(rel.estimator.samples, level):
+            for plate in rng.uniform(-4, 4, 300):
+                way = rng.choice((-1.0, 1.0))
+                samples.append((plate, 175 * (plate - true) - 30 * way + rng.normal(0, 40), way, 1.0))
+        rel.step(t0 + 0.02, spot, spot, (0, 0), 0.02)
+        rel.step(t0 + 0.04, goal, goal, (0, 0), 0.02)
+        assert rel.phase == "Goal reached"
+
+    assert rel.runs_used == 0, "Interrupted runs must not be learned"
+    for t0 in (400.0, 500.0, 600.0):
+        finish(t0, (level[0] + 0.4, level[1]))
+    learned = rel.calibration
+    assert rel.runs_used == 3 and not rel.message and pid.neutral_tilt() == learned[0]
+    assert np.allclose(learned[0], (level[0] + 0.4, level[1]), atol=0.12), learned
+    finish(700.0, (level[0] + 2.5, level[1]))
+    assert rel.calibration == learned and rel.runs_used == 3 and "roll" in rel.message, "A moved base is reported"
+    calibrate(800.0, 175.0, level)
+    assert rel.phase == "Level calibrated" and rel.runs_used == 0, "Calibrating discards the earlier runs"
+    print("[PASS] Level calibration: unknown gain recovered, failure keeps the old level, runs reuse and refine it")
 
 
 def test_relative_gui_smoke() -> None:
