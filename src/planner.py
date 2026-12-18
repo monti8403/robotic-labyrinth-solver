@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import heapq
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
+
+from .control import CarrotTracker
 
 
 @dataclass
@@ -25,6 +27,27 @@ class PlanResult:
     path_cells: List[Tuple[int, int]]
     waypoints_mm: List[Tuple[float, float]]
     expanded_nodes: int
+    path_mm: List[Tuple[float, float]] = field(default_factory=list)
+
+
+def point_to_segment_dist_mm(
+    px: float,
+    py: float,
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+) -> float:
+    """Euclidean distance from point (px, py) to line segment [(ax, ay), (bx, by)] in mm."""
+    abx = bx - ax
+    aby = by - ay
+    denom = abx * abx + aby * aby
+    if denom <= 1e-12:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * abx + (py - ay) * aby) / denom))
+    proj_x = ax + t * abx
+    proj_y = ay + t * aby
+    return math.hypot(px - proj_x, py - proj_y)
 
 
 def _nearest_free_cell(grid: np.ndarray, r: int, c: int, max_radius: int = 15) -> Optional[Tuple[int, int]]:
@@ -164,5 +187,135 @@ def plan_centerline_astar(
         pruned.append(path[best_next])
         idx = best_next
 
+    path_mm = [((c + 0.5) * mm_per_cell, (r + 0.5) * mm_per_cell) for (r, c) in path]
     waypoints_mm = [((c + 0.5) * mm_per_cell, (r + 0.5) * mm_per_cell) for (r, c) in pruned]
-    return PlanResult(success=True, path_cells=path, waypoints_mm=waypoints_mm, expanded_nodes=expanded)
+    return PlanResult(success=True, path_cells=path, waypoints_mm=waypoints_mm, expanded_nodes=expanded, path_mm=path_mm)
+
+
+class DirectionField:
+    """Goal-rooted shortest paths with a soft cost over the first 4 mm of clearance."""
+
+    # Camera height draws the walls up to some mm off. Beyond one ball radius the nearest
+    # free cell could be on the other side of the wall.
+    SNAP_MM = 10.0
+
+    def __init__(self, grid: np.ndarray, clearance: np.ndarray, goal: tuple, board_mm: float) -> None:
+        self.grid = grid
+        self.board_mm = board_mm
+        self.cell_mm = board_mm / grid.shape[1]
+        self.goal = goal
+        h, w = grid.shape
+        root = _nearest_free_cell(grid, *self.cell(goal))
+        self.distance = np.full(grid.shape, np.inf)
+        self._next = {}
+        self._length = {}
+        self._path_cell = None
+        if root is None:
+            return
+        if not self.free(goal):
+            centre = self._centre(root)
+            if math.dist(goal, centre) > self.SNAP_MM:
+                return
+            self.goal = centre
+        self.distance[root] = 0.0
+        self._length[root] = 0.0
+        queue = [(0.0, root)]
+        penalty = 1 + np.maximum(0, 4 - clearance) / 4
+        neighbors = [(dr, dc, math.hypot(dr, dc) * self.cell_mm)
+                     for dr in (-1, 0, 1) for dc in (-1, 0, 1) if dr or dc]
+        while queue:
+            cost, current = heapq.heappop(queue)
+            if cost > self.distance[current]:
+                continue
+            r, c = current
+            for dr, dc, length in neighbors:
+                nr, nc = r + dr, c + dc
+                if not (0 <= nr < h and 0 <= nc < w) or grid[nr, nc] or grid[nr, c] or grid[r, nc]:
+                    continue
+                candidate = cost + length * (penalty[nr, nc] + penalty[r, c]) / 2
+                if candidate < self.distance[nr, nc]:
+                    nxt = nr, nc
+                    self.distance[nxt] = candidate
+                    self._next[nxt] = current
+                    self._length[nxt] = self._length[current] + length
+                    heapq.heappush(queue, (candidate, nxt))
+
+    def cell(self, pos: tuple) -> tuple[int, int]:
+        return math.floor(pos[1] / self.cell_mm), math.floor(pos[0] / self.cell_mm)
+
+    def _centre(self, cell: tuple) -> tuple[float, float]:
+        return (cell[1] + 0.5) * self.cell_mm, (cell[0] + 0.5) * self.cell_mm
+
+    def free(self, pos: tuple) -> bool:
+        r, c = self.cell(pos)
+        return 0 <= r < self.grid.shape[0] and 0 <= c < self.grid.shape[1] and not self.grid[r, c]
+
+    def visible(self, start: tuple, end: tuple) -> bool:
+        if not self.free(end):
+            return False
+        dist = math.dist(start, end)
+        if self.free(start):
+            # The shared LOS skips its first 4 mm to allow escape from inflated cells.
+            for length in (self.cell_mm / 2, self.cell_mm, 1.5 * self.cell_mm, 4.0):
+                fraction = min(1.0, length / max(1e-9, dist))
+                if not self.free(tuple(a + fraction * (b - a) for a, b in zip(start, end))):
+                    return False
+        else:
+            cell = _nearest_free_cell(self.grid, *self.cell(start), max_radius=3)
+            if cell is None:
+                return False
+            r, c = cell
+            edge = (c + 0.5) * self.cell_mm, (r + 0.5) * self.cell_mm
+            if not self.visible(edge, end):
+                return False
+        return CarrotTracker._has_free_los_mm(*start, *end, self.grid, self.board_mm)
+
+    def aim(self, x: float, y: float):
+        """Return (visible point, remaining distance in mm, outgoing unit vector or None)."""
+        pos = x, y
+        cell = self.cell(pos)
+        if cell not in self._length:
+            if not self._length:
+                return None
+            # The ball is pressed on a wall drawn too thick: steer from the nearest cell with a route.
+            cell = min(self._length, key=lambda c: (c[0] - cell[0]) ** 2 + (c[1] - cell[1]) ** 2)
+            centre = self._centre(cell)
+            if math.dist(pos, centre) > self.SNAP_MM:
+                return None
+            x, y = pos = centre
+        if self.visible(pos, self.goal):
+            return self.goal, math.dist(pos, self.goal), None
+        if cell != self._path_cell:
+            path = [cell]
+            while path[-1] in self._next:
+                path.append(self._next[path[-1]])
+            self._path_cell = cell
+            self._path = path
+            self._points = [((c + 0.5) * self.cell_mm, (r + 0.5) * self.cell_mm) for r, c in path]
+            self._rays = np.asarray(self._points)
+        path, points = self._path, self._points
+        # Reject obvious occlusions using a subset of the shared LOS samples in bulk.
+        delta = self._rays - pos
+        length = np.hypot(delta[:, 0], delta[:, 1])
+        steps = np.maximum(4, np.ceil(length / (self.cell_mm * 0.5)))
+        first = np.minimum(steps, np.maximum(1, np.ceil(4 * steps / np.maximum(length, 1e-9))))
+        indices = np.floor(first[:, None] + (steps - first)[:, None] * np.arange(6) / 5)
+        fractions = indices / steps[:, None]
+        cols = np.rint((x + delta[:, 0, None] * fractions) / self.cell_mm - 0.5).astype(int)
+        rows = np.rint((y + delta[:, 1, None] * fractions) / self.cell_mm - 0.5).astype(int)
+        np.clip(cols, 0, self.grid.shape[1] - 1, out=cols)
+        np.clip(rows, 0, self.grid.shape[0] - 1, out=rows)
+        candidates = np.flatnonzero(~np.any(self.grid[rows, cols], axis=1))
+        for i in candidates[::-1]:
+            if not self.visible(pos, points[i]):
+                continue
+            target = points[i]
+            turn = None
+            if i + 1 < len(points):
+                j = min(i + max(1, round(10 / self.cell_mm)), len(points) - 1)
+                dx, dy = points[j][0] - target[0], points[j][1] - target[1]
+                norm = math.hypot(dx, dy)
+                if norm:
+                    turn = dx / norm, dy / norm
+            return target, math.dist(pos, target) + self._length[path[i]], turn
+        return None

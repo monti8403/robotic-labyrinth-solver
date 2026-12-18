@@ -11,58 +11,131 @@
     "dist_coeffs": null
   },
   "board": {
-    "board_mm": 200.0,
+    "board_mm": 220.0,
+    "board_width_mm": 220.0,
+    "board_height_mm": 220.0,
     "rectified_px": 500,
-    "manual_corners_px": null,
-    "cached_homography": null
+    "manual_corners_px": [
+      [
+        265.5,
+        26.8
+      ],
+      [
+        901.2,
+        30.6
+      ],
+      [
+        927.5,
+        664.9
+      ],
+      [
+        235.9,
+        671.1
+      ]
+    ],
+    "cached_homography": [
+      [
+        0.7374413038533424,
+        0.03547917951591151,
+        -210.5233012250043
+      ],
+      [
+        -0.029062318994430226,
+        0.8081021961338543,
+        -7.073540052719418
+      ],
+      [
+        -6.066738037398762e-05,
+        0.00011501925356644103,
+        1.0
+      ]
+    ],
+    "dynamic_homography": true
   },
   "marker_hsv": {
-    "h_low": 95,
-    "h_high": 130,
-    "s_low": 100,
+    "h_low": 168,
+    "h_high": 10,
+    "s_low": 130,
     "s_high": 255,
-    "v_low": 70,
+    "v_low": 80,
     "v_high": 255,
     "min_area_px": 60,
-    "max_area_px": 15000
-  },
-  "ball_hsv": {
-    "h_low": 165,
-    "h_high": 12,
-    "s_low": 110,
-    "s_high": 255,
-    "v_low": 70,
-    "v_high": 255,
-    "min_area_px": 80,
-    "max_area_px": 6000,
+    "max_area_px": 15000,
     "min_circularity": 0.45
   },
+  "ball_hsv": {
+    "h_low": 90,
+    "h_high": 130,
+    "s_low": 90,
+    "s_high": 255,
+    "v_low": 50,
+    "v_high": 255,
+    "min_area_px": 150,
+    "max_area_px": 5000,
+    "min_circularity": 0.3
+  },
   "maze": {
-    "wall_mode": "otsu",
+    "wall_mode": "adaptive",
     "manual_gray_thresh": 95,
+    "adaptive_block_size": 31,
+    "adaptive_c": 30,
     "morph_close_px": 5,
-    "ball_radius_mm": 8.0,
-    "safety_margin_mm": 1.0,
-    "grid_size": 100
+    "ball_radius_mm": 10.05,
+    "safety_margin_mm": 0.0,
+    "grid_size": 100,
+    "close_outer_border": true,
+    "wall_hsv": {
+      "h_low": 65,
+      "h_high": 105,
+      "s_low": 55,
+      "s_high": 255,
+      "v_low": 60,
+      "v_high": 255,
+      "min_area_px": 20,
+      "max_area_px": 200000,
+      "min_circularity": 0.0
+    }
   },
   "filter": {
-    "lpf_cutoff_hz": 4.5
+    "lpf_cutoff_hz": 4.5,
+    "max_jump_mm": 25.0
   },
   "planner": {
     "edt_weight": 3.0,
-    "los_min_clearance_mm": 2.0,
-    "acceptance_radius_mm": 8.0,
-    "goal_xy_mm": [180.0, 180.0]
+    "los_min_clearance_mm": 0.5,
+    "acceptance_radius_mm": 14.0,
+    "use_carrot": true,
+    "lookahead_mm": 32.0,
+    "goal_xy_mm": [
+      196.0,
+      196.0
+    ]
   },
   "control": {
-    "kp": 0.18,
-    "ki": 0.01,
-    "kd": 0.12,
+    "kp": 0.015,
+    "ki": 0.006,
+    "kd": 0.012,
     "tilt_max_deg": 6.0,
-    "integral_limit": 25.0,
-    "invert_x": false,
-    "invert_y": false,
+    "integral_limit": 480.0,
+    "integral_deadband_mm": 5.0,
+    "invert_x": true,
+    "invert_y": true,
     "swap_xy": false,
+    "roll_trim_deg": 0.48,
+    "pitch_trim_deg": 0.63,
+    "backlash_roll_deg": 3.0,
+    "backlash_pitch_deg": 3.0,
+    "backlash_hysteresis_deg": 0.35,
+    "backlash_ramp_deg": 3.0,
+    "controller_mode": "cascade_vel",
+    "cascade_v_max_mm_s": 42.0,
+    "stiction_ff_deg": 1.0,
+    "path_frame_control": true,
+    "v_min_mm_s": 20.0,
+    "rolling_ff_deg": 0.4,
+    "cross_deadband_mm": 4.0,
+    "goal_brake_zone_mm": 45.0,
+    "geofence_margin_mm": 18.0,
     "failsafe_timeout_ms": 500.0
   },
   "actuator": {

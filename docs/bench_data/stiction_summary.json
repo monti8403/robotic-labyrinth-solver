@@ -1,0 +1,21 @@
+{
+  "breakaway_deg": {
+    "+ROLL": 4.4,
+    "-ROLL": -0.4,
+    "+PITCH": 0.2,
+    "-PITCH": -2.0
+  },
+  "displacements_mm": {
+    "+ROLL": [-1.5, 6.2],
+    "-ROLL": [-4.5, -4.1],
+    "+PITCH": [-3.0, -5.9],
+    "-PITCH": [6.1, -0.7]
+  },
+  "stiction_roll_deg": 2.4,
+  "stiction_pitch_deg": 1.1,
+  "roll_trim_deg": 2.0,
+  "pitch_trim_deg": -0.9,
+  "invert_x": true,
+  "invert_y": true,
+  "swap_xy": false
+}

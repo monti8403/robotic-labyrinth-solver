@@ -9,11 +9,11 @@ This document provides **verified, primary bibliographic references** for every 
 | Pipeline Stage | Method / Mathematical Model | Verified Primary Reference | Course Alignment |
 | :--- | :--- | :--- | :--- |
 | **1. Optical Model & Lens Distortion** | Pinhole model, thin lens equation $\frac{1}{d_o}+\frac{1}{d_i}=\frac{1}{f}$, barrel/pincushion distortion | **[1] Szeliski (2022)**, Ch. 2.2 (Image Formation, Optics) | Directly taught in *Ingeniería de Visión* |
-| **2. Planar Perspective Rectification** | 2D projective homography $\tilde{\mathbf{x}}' \sim \mathbf{H}\tilde{\mathbf{x}}$ in $\mathbb{P}^2$, estimated from 4 coplanar colored corner markers via DLT (`cv2.getPerspectiveTransform`) | **[1] Szeliski (2022)**, Ch. 2.1 (Fig. 2.4) & Ch. 8.1–8.2; **[2] Hartley & Zisserman (2004)**, Ch. 4 (Direct Linear Transformation) | Homogeneous 2D transforms taught in *Transformaciones 2D*; simplified to colored corner markers per professor's feedback |
-| **3. Maze Wall Segmentation** | Matte-black wall tops on light MDF floor segmented automatically via **Otsu's method** (maximizing inter-class variance) + binary morphological closing/dilation | **[3] Otsu (1979)**; **[1] Szeliski (2022)**, Ch. 3.3 (Neighborhood operators & Binary Morphology) | Directly taught in *Operaciones puntuales y locales* (Otsu & morphology) |
-| **4. Chromatic Ball & Marker Segmentation** | RGB $\to$ HSV conversion decoupling chromaticity ($H, S$) from luminance ($V$), followed by morphological opening/closing + contour area/circularity gating | **[1] Szeliski (2022)**, Ch. 2.3.2 (Color spaces) & Ch. 3.3 (Morphology); **[4] Gonzalez & Woods (2018)**, Ch. 6 | HSV color segmentation & morphological noise removal directly taught in class |
-| **5. Sub-pixel Centroid Extraction** | Spatial image moments $x_c = M_{10}/M_{00}$, $y_c = M_{01}/M_{00}$ (`cv2.moments`) | **[4] Gonzalez & Woods (2018)**, Ch. 11 (Region descriptors); **[5] Hu (1962)** (original moment formulation) | Classical binary region centroid descriptor |
-| **6. Centroid & Velocity Low-Pass Filtering** | 1st-order recursive digital low-pass filter (EMA): $p_f(k) = \alpha p(k) + (1-\alpha)p_f(k-1)$ with $\alpha = \frac{2\pi f_c \Delta t}{1 + 2\pi f_c \Delta t}$ (backward-Euler discretization of $G(s)=\frac{1}{1+\tau s}$). Prevents $1/\Delta t$ noise amplification in velocity derivative | **[6] Åström & Hägglund (2006)**, Ch. 3 (Derivative filtering in PID); **[7] Oppenheim & Schafer (2010)**, Ch. 7 (Discrete-time IIR filters) | Corrects D2 citation error (previously mis-attributed to Hu 1962) and grounds $\alpha$ in cutoff frequency $f_c$ |
+| **2. Planar Perspective Rectification** | 2D projective homography $\tilde{\mathbf{x}}' \sim \mathbf{H}\tilde{\mathbf{x}}$ in $\mathbb{P}^2$, estimated from 4 coplanar colored corner markers via DLT (`cv2.getPerspectiveTransform`) | **[1] Szeliski (2022)**, Ch. 2.1 (Fig. 2.4) & Ch. 8.1–8.2; **[2] Hartley & Zisserman (2004)**, Ch. 4 (Direct Linear Transformation) | Homogeneous 2D projective transform ($3\times 3$, 8 DOF) taught in *Transformaciones 2D*; 4-point DLT estimation and radial undistortion hooks grounded in Szeliski / Hartley & Zisserman |
+| **3. Maze Wall Segmentation** | Gaussian pre-filtering + Otsu (`graythresh`), adaptive Gaussian threshold (`adaptthresh` for uneven lighting), or HSV chromatic gating (`wall_mode="hsv"` for cyan highlighter walls) + binary morphological Opening $\to$ Closing | **[3] Otsu (1979)**; **[1] Szeliski (2022)**, Ch. 3.3 (Neighborhood operators & Binary Morphology) | Gaussian filtering (no box artifacts), Otsu (`graythresh`), adaptive thresholding (`adaptthresh`), morphological opening/closing/fill, HSV space, and connected-component labeling (`bwlabel`) directly taught in class |
+| **4. Chromatic Ball & Marker Segmentation** | RGB $\to$ HSV conversion decoupling chromaticity ($H, S$) from luminance ($V$), followed by morphological opening/closing + contour area/circularity gating | **[1] Szeliski (2022)**, Ch. 2.3.2 (Color spaces) & Ch. 3.3 (Morphology); **[4] Gonzalez & Woods (2018)**, Ch. 6 | HSV color segmentation (class-recommended for lighting robustness) and morphological noise removal directly taught in class |
+| **5. Sub-pixel Centroid Extraction** | Spatial image moments $x_c = M_{10}/M_{00}$, $y_c = M_{01}/M_{00}$ (`cv2.moments`) + area/circularity gating *(HoughCircles not used)* | **[4] Gonzalez & Woods (2018)**, Ch. 11 (Region descriptors); **[5] Hu (1962)** (original moment formulation) | Classical binary region centroid descriptor (external extension beyond class Sobel/Canny/Watershed/Snakes contour tools) |
+| **6. Centroid & Velocity Low-Pass Filtering** | 1st-order recursive digital low-pass filter (EMA): $p_f(k) = \alpha p(k) + (1-\alpha)p_f(k-1)$ with $\alpha = \frac{2\pi f_c \Delta t}{1 + 2\pi f_c \Delta t}$ (backward-Euler discretization of $G(s)=\frac{1}{1+\tau s}$). Prevents $1/\Delta t$ noise amplification in velocity derivative | **[6] Åström & Hägglund (2006)**, Ch. 3 (Derivative filtering in PID); **[7] Oppenheim & Schafer (2010)**, Ch. 7 (Discrete-time IIR filters) | Corrects D2 citation error (previously mis-attributed to Hu 1962) and grounds $\alpha$ in cutoff frequency $f_c$ (course *Tracking y Movimiento* covers small-motion assumption, drift, optical flow, and SIFT) |
 | **7. Obstacle Inflation & Clearance Map** | Morphological dilation at full rectified resolution (`500×500 px`, `0.4 mm/px`) by $R_{\text{ball}} + m_{\text{safe}}$, plus exact linear-time **Euclidean Distance Transform (EDT)** $D(n)$ (`cv2.distanceTransform`) | **[1] Szeliski (2022)**, Ch. 3.3 (Distance transforms); **[8] Felzenszwalb & Huttenlocher (2012)**; **[9] Borgefors (1986)** | EDT is part of Szeliski Ch. 3.3; linear-time exact Euclidean metric |
 | **8. Center-Corridor A\* Path Planning** | Cost-weighted A\* on a `100×100` grid (`2 mm/cell`): edge cost accumulates non-negative wall-clearance penalty in $g(n)$: $g(n) = g(p) + d(p,n) + w_{\text{dist}}\frac{1}{1 + D(n)}$, with admissible Euclidean heuristic $h(n) = \|n - n_{\text{goal}}\|_2$ and $f(n) = g(n) + h(n)$ | **[10] Hart, Nilsson & Raphael (1968)** (A\* admissibility & optimality) | Fixes D2 Eq. (5) so $h(n)$ remains strictly admissible ($h(n) \le h^*(n)$ because penalty $\ge 0$) |
 | **9. Rolling-Sphere Plant Dynamics** | Pure rolling without slip of a solid sphere ($J = \frac{2}{5}mR^2$): $\ddot{x} = \frac{5}{7}g\sin\theta_x - b\dot{x}$ *(Note: for a hollow sphere $J = \frac{2}{3}mR^2 \Rightarrow \frac{3}{5}g\sin\theta_x$)* | **[11] Awtar et al. (2002)**, *Mechatronics*, 12(2), pp. 217–228 | Standard ball-and-plate Lagrangian/Newton-Euler derivation |
@@ -21,6 +21,27 @@ This document provides **verified, primary bibliographic references** for every 
 | **11. Closed-Form 2-DOF Linkage IK** | Exact 3D pushrod loop-closure solved onboard ESP32 (`R = Ry(pitch) Rx(roll)`, $\theta_i = \text{atan2}(b,a) - \arccos(c/\sqrt{a^2+b^2})$) | Derived directly from physical CAD geometry (`Design_e1r0`, `Labirinto_ESP32.ino`) and self-verified at boot within `0.01°` | Eliminates host/firmware geometry duplication |
 
 ---
+
+The optional steady-state position/velocity filter in pipeline stage 6 uses the
+discrete algebraic Riccati equation with $F=\begin{bmatrix}1&\Delta t\\0&1\end{bmatrix}$,
+$H=[1,0]$, $Q=\sigma_a^2gg^\top$ for $g=[\Delta t^2/2,\Delta t]^\top$ (piecewise-constant
+random acceleration), and $R=\sigma_r^2$. The stabilizing solution gives
+$r=(4+\lambda-\sqrt{8\lambda+\lambda^2})/4$ for
+$\lambda=\sigma_a\Delta t^2/\sigma_r$, and the gain is
+$K=[1-r^2,\ 2(1-r)^2/\Delta t]^\top$. With variable frame timing the code evaluates
+the fixed-period solution at the current interval. The tests compare the closed form
+with covariance iteration at two fixed frame periods.
+
+Relative mode fits raw positions locally to $p(t) = p_c + v_c(t-t_c) + a_c(t-t_c)^2/2$
+by least squares. For each tilt axis, it subtracts the inferred rolling tilt
+$s(a_c/K + f\,\mathrm{sign}(v_c))$ from the delayed play-model plate angle.
+The signs come from the configured coordinate transform. The plant gain follows
+stage 9, with bench-derived delay, play widths and friction recorded in the
+project context and test log. A scalar recursive update clips large innovations
+and discounts overlapping windows. Its SD describes uncertainty under the
+estimator model. Direction fields run the Dijkstra search below from the
+destination on the same inflated grid, using symmetric edge costs that decrease
+with clearance over the first 4 mm outside inflation.
 
 ## 2. Algorithmic Complexity Corrections (Replacing D2 Table 7)
 
