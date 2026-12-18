@@ -334,6 +334,17 @@ Where in the exposure the phone takes the timestamp is not documented.
 
 **Decoder.** On a synthetic 720p stream `imuninn.video.H264Decoder` held back 9 frames; `LowDelayDecoder` holds 0.
 
+---
+
+## iPhone USB 60 Hz Closed-Loop Maze Bench (`COM7`, `1440x1080@60`) - 2026-12-18
+
+Branch `feat/iphone-studio-integration` (`config/phone_config.json`, `stabilization=off`, `lens=wide`, 1-in-flight ACK UART pacing + ball cast-shadow filter).
+
+- **Archived CSV:** [`docs/bench_data/closedloop_enrico_20261218_162258.csv`](./bench_data/closedloop_enrico_20261218_162258.csv) (`N = 7,985`, duration `134.4 s`).
+- **Loop & UART Latency:** **`59.30 Hz`** effective loop rate; `uart_ack_rtt_ms` (`N = 4,647`) **`18.70 ms`** mean / **`36.55 ms`** p95 / **`95.49 ms`** max (down from `244.85 ms` mean / `890.22 ms` max before 1-in-flight ACK pacing).
+- **Control & Motion Metrics (`review_20261213_csv_metrics.py`):** `0.06 flips/s`, `0` saturations, `0` replans, `70%` stalled (`76.3 s` longest stall on bare MDF), peak speed `112 mm/s` (4 breakaways, max `122.9 mm/s`), `1× GOAL REACHED` (Seg 3 `(144, 14) mm`).
+- **Observation:** Serial queue lag and runaway `300+ mm/s` shots are resolved; remaining bottleneck is static-friction stall ceiling on bare MDF (`76.3 s` longest stall).
+
 ## Bench procedure — Kalman, optical tilt feedback and unstick pulses
 
 1. Remove the ball, open SW1 and keep PWM off. Mount the iPhone in its run position and keep the same lens, format, framing and marker settings for all runs. On a second phone, start phyphox **Acceleration with g** and enable remote access. From this worktree run `python -m tools.camera_tilt --phyphox http://PHONE-IP:8080`. The probe defaults to `config/phone_config.json`. Use `--config` for the same preset as the solver, or `--phone usb|IP` / `--camera INDEX` for a video source override.
