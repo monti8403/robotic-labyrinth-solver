@@ -1119,7 +1119,18 @@ def test_phone_config_and_camera_compat() -> None:
     out_260 = pid.update((132.0, 50.0), (100.0, 50.0), (260.0, 0.0), 1 / 60, (1.0, 0.0), 100.0, True)
     assert math.isclose(out_260.u_along_deg, -1.50, abs_tol=1e-6), out_260.u_along_deg
     assert pid._vel_int_along >= 0.0, f"Expected no negative integral windup, got {pid._vel_int_along}"
-    print("[PASS] CameraConfig additive defaults, phone_config.json & >140 mm/s soft braking verified")
+
+    # Verify localized ball cast-shadow crescent is removed by segment_maze without erasing nearby real walls
+    scfg = SystemConfig.load(ROOT / "config" / "phone_config.json")
+    sv = VisionPipeline(scfg)
+    img = np.full((500, 500, 3), 205, dtype=np.uint8)
+    cv2.line(img, (40, 260), (460, 260), (25, 25, 25), 7)       # real horizontal wall
+    cv2.circle(img, (250, 200), 23, (230, 80, 10), -1)          # blue ball in BGR
+    cv2.ellipse(img, (224, 192), (10, 18), 0, 0, 360, (45, 45, 45), -1)  # cast shadow crescent left of ball
+    smap = sv.segment_maze(img, mask_out_ball=True)
+    assert int(np.sum(smap.walls_bin_px[170:220, 205:230] > 0)) == 0, "Ball shadow crescent must be removed"
+    assert int(np.sum(smap.walls_bin_px[254:266, 60:440] > 0)) > 500, "Real maze wall must be preserved"
+    print("[PASS] CameraConfig, phone_config.json, >140 mm/s soft brake & ball-shadow filter verified")
 
 
 if __name__ == "__main__":

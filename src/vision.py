@@ -391,6 +391,7 @@ class VisionPipeline:
         marker_m = hsv_mask(hsv, self.cfg.marker_hsv)
         marker_m = cv2.dilate(marker_m, self._kernel_3, iterations=1)
         walls_bin = cv2.bitwise_and(walls_bin, cv2.bitwise_not(marker_m))
+        ball_shadow_zone: Optional[Tuple[float, float, float]] = None
         if mask_out_ball and mode != "hsv":
             det, _ = self.detect_ball(rectified_bgr)
             if det.found:
@@ -404,6 +405,7 @@ class VisionPipeline:
                     0,
                     -1,
                 )
+                ball_shadow_zone = (det.x_px, det.y_px, float(r_px + 22))
 
         # Morphology aligned with course slides: Opening (remove isolated noise), then Closing (bridge gaps)
         walls_bin = cv2.morphologyEx(walls_bin, cv2.MORPH_OPEN, self._kernel_3)
@@ -411,13 +413,29 @@ class VisionPipeline:
         close_se = cv2.getStructuringElement(cv2.MORPH_RECT, (k_close, k_close))
         walls_bin = cv2.morphologyEx(walls_bin, cv2.MORPH_CLOSE, close_se)
 
-        # Remove isolated tiny noise/glue speckles (< 35 px^2) that would inflate into corridor blockers
+        # Remove isolated tiny noise/glue speckles (< 35 px^2) and isolated ball cast-shadow crescents
+        # strictly contained inside the ball's shadow neighborhood (real walls extend far beyond).
         num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(walls_bin, connectivity=8)
         if num_labels > 1:
             cleaned = np.zeros_like(walls_bin)
             for lbl in range(1, num_labels):
-                if stats[lbl, cv2.CC_STAT_AREA] >= 35:
-                    cleaned[labels == lbl] = 255
+                area = int(stats[lbl, cv2.CC_STAT_AREA])
+                if area < 35:
+                    continue
+                if ball_shadow_zone is not None and area < 500:
+                    bx, by, r_sh = ball_shadow_zone
+                    x0 = float(stats[lbl, cv2.CC_STAT_LEFT])
+                    y0 = float(stats[lbl, cv2.CC_STAT_TOP])
+                    x1 = x0 + float(stats[lbl, cv2.CC_STAT_WIDTH])
+                    y1 = y0 + float(stats[lbl, cv2.CC_STAT_HEIGHT])
+                    if max(
+                        math.hypot(x0 - bx, y0 - by),
+                        math.hypot(x1 - bx, y0 - by),
+                        math.hypot(x0 - bx, y1 - by),
+                        math.hypot(x1 - bx, y1 - by),
+                    ) <= r_sh:
+                        continue
+                cleaned[labels == lbl] = 255
             walls_bin = cleaned
 
         # Optionally reinforce the 3 px outer perimeter when corner markers sit directly on the outer walls

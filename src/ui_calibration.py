@@ -206,7 +206,7 @@ class CalibrationTab:
             float(cfg.maze.manual_gray_thresh), "manual_gray_thresh", self._on_wall_slider,
         )
         self._add_slider(
-            maze_card.body, "Adaptive C (shadow)", 1, 35, 1,
+            maze_card.body, "Adaptive C (shadow)", 1, 50, 1,
             float(cfg.maze.adaptive_c), "adaptive_c", self._on_wall_slider,
         )
         self._add_slider(

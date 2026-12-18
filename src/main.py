@@ -934,9 +934,12 @@ def main() -> None:
     root.bind("<KeyPress>", on_key)
 
     HUD_MIN_INTERVAL_S = 1.0 / 30.0
+    UART_INFLIGHT_TIMEOUT_S = 0.060
     last_hud_render_t = 0.0
     last_calib_render_t = 0.0
     pending_ack_rtt_ms = -1.0
+    in_flight_seq: Optional[int] = None
+    last_uart_send_t = 0.0
 
     def tick() -> None:
         nonlocal t_prev, maze_map, plan, plan_in_progress, pending_plan, plan_gen
@@ -945,7 +948,7 @@ def main() -> None:
         nonlocal last_roll_cmd, last_pitch_cmd, last_cap_ms, last_proc_ms, last_ack_rtt_ms, last_fps
         nonlocal last_failsafe, last_geofence_tripped, last_dyn_h_status
         nonlocal offpath_since_t, last_auto_replan_t, last_replan_pos, last_tracked_wp_idx
-        nonlocal last_hud_render_t, last_calib_render_t, pending_ack_rtt_ms
+        nonlocal last_hud_render_t, last_calib_render_t, pending_ack_rtt_ms, in_flight_seq, last_uart_send_t
 
         if not running:
             return
@@ -955,6 +958,10 @@ def main() -> None:
             if ack is not None:
                 pending_ack_rtt_ms = ack.rtt_ms
                 last_ack_rtt_ms = ack.rtt_ms
+                if in_flight_seq is not None and ack.seq >= in_flight_seq:
+                    in_flight_seq = None
+        else:
+            in_flight_seq = None
 
         tab_idx = active_tab_index()
         is_open_plate = open_plate_var.get()
@@ -1217,14 +1224,28 @@ def main() -> None:
 
         seq: Optional[int] = None
         if pwm_active:
-            if cfg.actuator.use_seq_ack:
-                seq_counter += 1
-                seq = seq_counter
-            if (not control_active) or failsafe:
-                nr, np_ = pid.neutral_tilt()
-                actuator.send_tilt(nr, np_, seq=seq)
-            else:
-                actuator.send_tilt(roll_cmd, pitch_cmd, seq=seq)
+            # 1-in-flight ACK pacing for Enrico ESP32: vision/PID run at full 60 Hz,
+            # while UART never overruns the ESP32 50 Hz LEDC update (~30-40 ms) queue.
+            safety_override = (not control_active) or bool(failsafe)
+            use_pacing = isinstance(actuator, EnricoESP32Actuator) and cfg.actuator.use_seq_ack
+            can_send = (
+                safety_override
+                or (not use_pacing)
+                or (in_flight_seq is None)
+                or ((t5 - last_uart_send_t) >= UART_INFLIGHT_TIMEOUT_S)
+            )
+            if can_send:
+                if cfg.actuator.use_seq_ack:
+                    seq_counter += 1
+                    seq = seq_counter
+                if safety_override:
+                    nr, np_ = pid.neutral_tilt()
+                    actuator.send_tilt(nr, np_, seq=seq)
+                else:
+                    actuator.send_tilt(roll_cmd, pitch_cmd, seq=seq)
+                last_uart_send_t = time.perf_counter()
+                if use_pacing and seq is not None:
+                    in_flight_seq = seq
         t6 = time.perf_counter()
 
         if pwm_active:
@@ -1232,6 +1253,8 @@ def main() -> None:
             if ack is not None:
                 pending_ack_rtt_ms = ack.rtt_ms
                 last_ack_rtt_ms = ack.rtt_ms
+                if in_flight_seq is not None and ack.seq >= in_flight_seq:
+                    in_flight_seq = None
         ack_rtt_ms = pending_ack_rtt_ms
         pending_ack_rtt_ms = -1.0
 
