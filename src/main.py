@@ -26,6 +26,7 @@ from .config import DEFAULT_CONFIG_PATH, SystemConfig
 from .control import CarrotTracker, DecoupledDualPID, WaypointManager
 from .logger import RunLogger
 from .planner import PlanResult, plan_centerline_astar, point_to_segment_dist_mm
+from .tilt import TiltEstimator
 from .ui_calibration import CalibrationTab, count_marker_candidates
 from .ui_tk import (
     FONT_MONO,
@@ -49,6 +50,7 @@ from .vision import (
     BallJumpGate,
     FirstOrderLowPassFilter,
     MazeMap,
+    SteadyStateKalmanFilter,
     VisionPipeline,
     save_image_unicode,
     step_ball_filter,
@@ -155,7 +157,16 @@ def main() -> None:
 
     vision = VisionPipeline(cfg)
     jump_gate = BallJumpGate(max_jump_mm=cfg.filter.max_jump_mm)
-    lpf = FirstOrderLowPassFilter(cutoff_hz=cfg.filter.lpf_cutoff_hz)
+
+    def make_ball_filter(mode: str) -> FirstOrderLowPassFilter | SteadyStateKalmanFilter:
+        if mode == "kalman":
+            return SteadyStateKalmanFilter(cfg.filter.kalman_sigma_r_mm, cfg.filter.kalman_sigma_a_mm_s2)
+        if mode != "ema":
+            raise ValueError(f"Unknown filter mode: {mode}")
+        return FirstOrderLowPassFilter(cutoff_hz=cfg.filter.lpf_cutoff_hz)
+
+    lpf = make_ball_filter(cfg.filter.mode)
+    tilt_estimator = TiltEstimator(cfg.board)
     pid = DecoupledDualPID(cfg.control)
     wp_mgr = WaypointManager(acceptance_radius_mm=cfg.planner.acceptance_radius_mm)
     carrot = CarrotTracker(
@@ -211,6 +222,10 @@ def main() -> None:
     last_vx = 0.0
     last_vy = 0.0
     last_roll_cmd, last_pitch_cmd = pid.neutral_tilt()
+    last_base_cmd: Optional[Tuple[float, float]] = None
+    last_tilt_ref = (0.0, 0.0)
+    tilt_measured: Optional[Tuple[float, float]] = None
+    tilt_status = "Waiting for camera frame"
     last_cap_ms = 0.0
     last_proc_ms = 0.0
     last_ack_rtt_ms = -1.0
@@ -244,6 +259,9 @@ def main() -> None:
     dyn_h_var = tk.BooleanVar(value=cfg.board.dynamic_homography)
     carrot_var = tk.BooleanVar(value=cfg.planner.use_carrot)
     path_frame_var = tk.BooleanVar(value=cfg.control.path_frame_control)
+    kalman_var = tk.BooleanVar(value=cfg.filter.mode == "kalman")
+    tilt_feedback_var = tk.BooleanVar(value=False)
+    unstick_var = tk.BooleanVar(value=cfg.control.unstick_pulses)
     edt_var = tk.BooleanVar(value=False)
     gf_var = tk.BooleanVar(value=geofence_mm > 0.0)
 
@@ -256,6 +274,7 @@ def main() -> None:
 
     def _invalidate_maze_and_plan() -> None:
         nonlocal maze_map, cached_wall_tint, cached_edt_color, plan, plan_gen, plan_in_progress, pending_plan, ui_dirty, last_replan_pos
+        cancel_unstick()
         maze_map = None
         cached_wall_tint = None
         cached_edt_color = None
@@ -435,10 +454,19 @@ def main() -> None:
             wp_txt = f"{wp_mgr.idx}/{max(0, len(wp_mgr.waypoints) - 1)}" if wp_mgr.waypoints else "--"
         telemetry.set("Waypoint", wp_txt)
         telemetry.set("Dynamic H", last_dyn_h_status)
+        telemetry.set("Tilt measured (R / P)", tilt_text(tilt_measured) if tilt_measured is not None else tilt_status)
+        telemetry.set("Tilt reference", tilt_text(last_tilt_ref))
+        telemetry.set("Tilt correction", tilt_text(pid.tilt_correction))
+        pulse = ("Idle", "Pulse", "Observe")[pid.unstick_state]
+        telemetry.set("Unstick", f"{pulse} {pid.unstick_amp_deg:.1f}°" if pid.unstick_state else pulse)
         telemetry.set("Solver Mode", mode_tag)
+
+    def tilt_text(angles: Tuple[float, float]) -> str:
+        return f"{angles[0]:+.2f}° / {angles[1]:+.2f}°"
 
     def on_board_click(ix: int, iy: int) -> None:
         nonlocal goal_mm, plan, plan_gen, plan_in_progress, pending_plan, ui_dirty, last_replan_pos
+        cancel_unstick()
         is_open_plate = open_plate_var.get()
         gx_mm = ix * cfg.board.mm_per_px
         gy_mm = iy * cfg.board.mm_per_px
@@ -495,6 +523,10 @@ def main() -> None:
             "Velocity",
             "Waypoint",
             "Dynamic H",
+            "Tilt measured (R / P)",
+            "Tilt reference",
+            "Tilt correction",
+            "Unstick",
             "Solver Mode",
         ],
     )
@@ -503,6 +535,13 @@ def main() -> None:
         nonlocal ui_dirty
         ui_dirty = True
 
+    def cancel_unstick() -> None:
+        nonlocal last_roll_cmd, last_pitch_cmd, last_base_cmd, last_tilt_ref
+        if pid.abort_unstick():
+            last_roll_cmd, last_pitch_cmd = pid.neutral_tilt()
+            last_base_cmd, last_tilt_ref = None, (0.0, 0.0)
+            send_tilt_command((last_roll_cmd, last_pitch_cmd), time.perf_counter(), urgent=True)
+
     def stop_pwm() -> None:
         nonlocal pwm_active, control_active, prev_ball_found
         pwm_active = False
@@ -510,6 +549,8 @@ def main() -> None:
         prev_ball_found = False
         actuator.stop()
         pid.reset()
+        if isinstance(lpf, SteadyStateKalmanFilter):
+            lpf.reset()
         jump_gate.reset()
         mark_dirty()
         print("[STOP PWM] Servos stopped / disarmed.")
@@ -522,6 +563,8 @@ def main() -> None:
                 control_active = True
                 prev_ball_found = False
                 pid.reset()
+                if isinstance(lpf, SteadyStateKalmanFilter):
+                    lpf.reset()
                 jump_gate.reset()
                 mark_dirty()
                 print("[INFO] PWM ARMED & closed-loop PID ACTIVE (press 'r' to pause in HOLD, 'd'/SPACE for PWM OFF).")
@@ -531,7 +574,10 @@ def main() -> None:
         elif control_active:
             control_active = False
             prev_ball_found = False
+            cancel_unstick()
             pid.reset()
+            if isinstance(lpf, SteadyStateKalmanFilter):
+                lpf.reset()
             jump_gate.reset()
             mark_dirty()
             print("[INFO] Closed-loop PID PAUSED (HOLDING level trim with PWM ON).")
@@ -539,20 +585,28 @@ def main() -> None:
             control_active = True
             prev_ball_found = False
             pid.reset()
+            if isinstance(lpf, SteadyStateKalmanFilter):
+                lpf.reset()
             jump_gate.reset()
             mark_dirty()
             print("[INFO] Closed-loop PID RESUMED.")
 
     def reconnect_camera() -> Tuple[bool, str]:
-        nonlocal last_frame_seq, latest_frame, latest_rect
+        nonlocal last_frame_seq, latest_frame, latest_rect, t_capture_prev
+        nonlocal tilt_estimator, tilt_measured, tilt_status
         if pwm_active:
             stop_pwm()
         if cam_holder[0] is not None:
             cam_holder[0].stop_and_release()
             cam_holder[0] = None
         last_frame_seq = -1
+        t_capture_prev = None
         latest_frame = None
         latest_rect = None
+        if isinstance(lpf, SteadyStateKalmanFilter):
+            lpf.reset()
+        tilt_estimator = TiltEstimator(cfg.board)
+        tilt_measured, tilt_status = None, "Waiting for camera frame"
         _invalidate_maze_and_plan()
         try:
             new_cap = open_video_source(cfg, None)
@@ -598,6 +652,7 @@ def main() -> None:
         nonlocal maze_map, plan, plan_gen, plan_in_progress, pending_plan
         if open_plate_var.get() or latest_rect is None:
             return
+        cancel_unstick()
         maze_map = vision.segment_maze(latest_rect, mask_out_ball=True)
         _cache_maze_overlays(maze_map)
         plan_gen += 1
@@ -672,6 +727,7 @@ def main() -> None:
         _solver_toast("DYNAMIC H(t) ON" if cfg.board.dynamic_homography else "STATIC H0", "accent", 2.0)
 
     def toggle_carrot() -> None:
+        cancel_unstick()
         cfg.planner.use_carrot = bool(carrot_var.get())
         if cfg.planner.use_carrot:
             carrot.resync_full_path()
@@ -680,6 +736,7 @@ def main() -> None:
         print(f"[INFO] Path tracker switched to {'CARROT (L=' + str(cfg.planner.lookahead_mm) + ' mm)' if cfg.planner.use_carrot else 'WAYPOINTS'}.")
 
     def toggle_path_frame() -> None:
+        cancel_unstick()
         cfg.control.path_frame_control = bool(path_frame_var.get())
         pid.sync_from_config()
         pid.reset(reset_backlash=False)
@@ -697,12 +754,44 @@ def main() -> None:
             f"cross_db={cfg.control.cross_deadband_mm:.1f} mm, brake_zone={cfg.control.goal_brake_zone_mm:.0f} mm)."
         )
 
+    def toggle_kalman() -> None:
+        nonlocal lpf
+        mode = "kalman" if kalman_var.get() else "ema"
+        try:
+            lpf = make_ball_filter(mode)
+        except ValueError as exc:
+            kalman_var.set(cfg.filter.mode == "kalman")
+            _solver_toast(str(exc), "amber")
+            return
+        cfg.filter.mode = mode
+        mark_dirty()
+
+    def toggle_tilt_feedback() -> None:
+        if tilt_feedback_var.get():
+            reason = "Waiting for camera frame" if latest_frame is None else tilt_estimator.status(
+                (latest_frame.shape[1], latest_frame.shape[0])
+            )
+            if reason:
+                tilt_feedback_var.set(False)
+                _solver_toast(f"TILT FEEDBACK UNAVAILABLE | {reason}", "amber")
+                return
+        pid.tilt_feedback = tilt_feedback_var.get()
+        mark_dirty()
+
+    def toggle_unstick() -> None:
+        cancel_unstick()
+        cfg.control.unstick_pulses = unstick_var.get()
+        mark_dirty()
+
     make_checkbutton(ctrl_card.body, "Dynamic H(t) per-frame tracking", dyn_h_var, toggle_dyn_h).pack(fill=tk.X)
     make_checkbutton(ctrl_card.body, "Carrot Pure Pursuit (dense A*)", carrot_var, toggle_carrot).pack(fill=tk.X)
     make_checkbutton(ctrl_card.body, "Path-Frame Control (v_min + quiet cross)", path_frame_var, toggle_path_frame).pack(fill=tk.X)
     make_checkbutton(ctrl_card.body, "Open-Plate Mode (M3, ignore walls)", open_plate_var, toggle_open_plate).pack(fill=tk.X)
     make_checkbutton(ctrl_card.body, "Show EDT Clearance Heatmap (e)", edt_var, mark_dirty).pack(fill=tk.X)
     make_checkbutton(ctrl_card.body, "Enable Border Geofence (g)", gf_var, toggle_geofence).pack(fill=tk.X)
+    make_checkbutton(ctrl_card.body, "Kalman filter", kalman_var, toggle_kalman).pack(fill=tk.X)
+    make_checkbutton(ctrl_card.body, "Tilt feedback", tilt_feedback_var, toggle_tilt_feedback).pack(fill=tk.X)
+    make_checkbutton(ctrl_card.body, "Unstick pulses", unstick_var, toggle_unstick).pack(fill=tk.X)
 
     # Quick Bench Tuning Card (trim +/-0.1 deg + live acceptance radius, backlash & integral limit)
     tune_card = Card(side.body, "Quick Bench Tuning")
@@ -719,6 +808,7 @@ def main() -> None:
     ctrl_mode_btns: dict[str, tk.Button] = {}
 
     def set_controller_mode(mode_key: str) -> None:
+        cancel_unstick()
         cfg.control.controller_mode = mode_key
         pid.sync_from_config()
         pid.reset(reset_backlash=False)
@@ -884,6 +974,7 @@ def main() -> None:
     running = True
     t_start = time.perf_counter()
     t_prev = t_start
+    t_capture_prev: Optional[float] = None
 
     def on_close() -> None:
         nonlocal running
@@ -941,14 +1032,42 @@ def main() -> None:
     in_flight_seq: Optional[int] = None
     last_uart_send_t = 0.0
 
+    def send_tilt_command(command: Tuple[float, float], now: float, *, urgent: bool = False) -> bool:
+        nonlocal seq_counter, in_flight_seq, last_uart_send_t
+        if not pwm_active:
+            return False
+        use_pacing = isinstance(actuator, EnricoESP32Actuator) and cfg.actuator.use_seq_ack
+        if use_pacing and not urgent and in_flight_seq is not None and now - last_uart_send_t < UART_INFLIGHT_TIMEOUT_S:
+            return False
+        seq = None
+        if cfg.actuator.use_seq_ack:
+            seq_counter += 1
+            seq = seq_counter
+        actuator.send_tilt(*command, seq=seq)
+        last_uart_send_t = time.perf_counter()
+        if use_pacing:
+            in_flight_seq = seq
+        return True
+
+    def apply_tilt_feedback(
+        reference: Optional[Tuple[float, float]], command: Tuple[float, float], dt_s: float, *, integrate: bool
+    ) -> Tuple[float, float]:
+        was_enabled = pid.tilt_feedback
+        command = pid.apply_tilt_feedback(reference, command, tilt_measured, dt_s, integrate=integrate)
+        if was_enabled and not pid.tilt_feedback:
+            tilt_feedback_var.set(False)
+            _solver_toast(f"TILT FEEDBACK OFF | {pid.tilt_feedback_fault}", "amber")
+        return command
+
     def tick() -> None:
-        nonlocal t_prev, maze_map, plan, plan_in_progress, pending_plan, plan_gen
-        nonlocal last_ball_seen_t, seq_counter, latest_frame, latest_rect
+        nonlocal t_prev, t_capture_prev, maze_map, plan, plan_in_progress, pending_plan, plan_gen
+        nonlocal last_ball_seen_t, latest_frame, latest_rect
         nonlocal last_frame_seq, ui_dirty, last_ball_found, prev_ball_found, last_fx, last_fy, last_vx, last_vy
         nonlocal last_roll_cmd, last_pitch_cmd, last_cap_ms, last_proc_ms, last_ack_rtt_ms, last_fps
+        nonlocal last_base_cmd, last_tilt_ref, tilt_measured, tilt_status
         nonlocal last_failsafe, last_geofence_tripped, last_dyn_h_status
         nonlocal offpath_since_t, last_auto_replan_t, last_replan_pos, last_tracked_wp_idx
-        nonlocal last_hud_render_t, last_calib_render_t, pending_ack_rtt_ms, in_flight_seq, last_uart_send_t
+        nonlocal last_hud_render_t, last_calib_render_t, pending_ack_rtt_ms, in_flight_seq
 
         if not running:
             return
@@ -993,6 +1112,12 @@ def main() -> None:
         captured = cam_holder[0].get_latest(last_frame_seq) if cam_holder[0] is not None else None
         if captured is None:
             now_idle = time.perf_counter()
+            if now_idle - t_prev > 0.1 and pid.unstick_state:
+                cancel_unstick()
+                ui_dirty = True
+            if pid.tilt_feedback and pid.tilt_missing_s + now_idle - t_prev > 0.5 + 1e-12:
+                tilt_measured, tilt_status = None, "Camera frame missing"
+                apply_tilt_feedback(None, pid.neutral_tilt(), now_idle - t_prev, integrate=False)
             if tab_idx == 0 and calib_tab.ui_dirty:
                 calib_tab.ui_dirty = False
                 last_calib_render_t = now_idle
@@ -1006,8 +1131,12 @@ def main() -> None:
             return
 
         last_frame_seq = captured.seq
-        dt_s = max(1e-4, captured.t_end - t_prev)
+        interval = captured.t_end - t_prev
+        if captured.capture_time_s is not None and t_capture_prev is not None:
+            interval = captured.capture_time_s - t_capture_prev
+        dt_s = max(1e-4, interval)
         t_prev = captured.t_end
+        t_capture_prev = captured.capture_time_s
         last_fps = 1.0 / dt_s
 
         frame = vision.undistort(captured.frame)
@@ -1030,11 +1159,18 @@ def main() -> None:
         t1 = time.perf_counter()
         cap_ms = captured.capture_ms
 
+        h_updated = False
         if dyn_h_var.get():
             h_updated, h_n = vision.update_dynamic_homography(frame)
             last_dyn_h_status = f"LOCKED ({h_n}/4)" if h_updated else f"HOLD ({h_n}/4)"
         else:
             last_dyn_h_status = "STATIC"
+
+        tilt_measured = None
+        calibration_issue = tilt_estimator.status((frame.shape[1], frame.shape[0]))
+        if calibration_issue is None and h_updated:
+            tilt_measured = tilt_estimator.measure(vision._last_corners_px)
+        tilt_status = calibration_issue or ("Need 4 fresh markers" if dyn_h_var.get() else "Dynamic H is off")
 
         if vision.H is None:
             corners, _ = vision.detect_colored_markers(frame)
@@ -1042,6 +1178,10 @@ def main() -> None:
                 vision.compute_homography(corners)
                 print("[INFO] Homography calibrated automatically from 4 colored markers.")
             else:
+                cancel_unstick()
+                if pid.tilt_feedback or any(pid.tilt_correction):
+                    apply_tilt_feedback(None, pid.neutral_tilt(), dt_s, integrate=False)
+                telemetry.set("Tilt measured (R / P)", tilt_status)
                 vis = frame.copy()
                 cv2.putText(
                     vis,
@@ -1072,10 +1212,15 @@ def main() -> None:
         det = jump_gate.filter(raw_det)
         t3 = time.perf_counter()
 
+        unstick_before = pid.unstick_state
+        failures_before = pid.unstick_failures
+        pulse_interrupted = False
+        dropout_command = (last_roll_cmd, last_pitch_cmd)
         if det.found:
             last_ball_seen_t = t3
         else:
-            pid.interrupt_standstill()
+            dropout_command = pid.ball_dropout_tilt(dropout_command)
+            pulse_interrupted = bool(unstick_before)
         fx, fy, vx, vy = step_ball_filter(lpf, det.found, det.x_mm, det.y_mm, dt_s, prev_ball_found)
         prev_ball_found = det.found
         t4 = time.perf_counter()
@@ -1151,6 +1296,7 @@ def main() -> None:
                 offpath_since_t = None
                 plan_gen += 1
                 replan_event = 1
+                pulse_interrupted = pid.abort_unstick()
                 if seg_dist > 25.0:
                     pid.reset(reset_backlash=False)
                 _launch_astar_async(plan_gen, maze_map, (fx, fy), goal_mm, rect.copy())
@@ -1163,6 +1309,8 @@ def main() -> None:
         failsafe = 0
         geofence_tripped = False
         roll_cmd, pitch_cmd = pid.neutral_tilt()
+        base_cmd = None
+        tilt_ref = (0.0, 0.0)
         u_along_deg, u_cross_deg = 0.0, 0.0
         stall_boost = False
         active_wp = carrot.active_target if use_carrot_now else wp_mgr.active_waypoint
@@ -1181,6 +1329,8 @@ def main() -> None:
             failsafe = 1
             geofence_tripped = True
             pid.reset(reset_backlash=False)
+            if isinstance(lpf, SteadyStateKalmanFilter):
+                lpf.reset()
             jump_gate.reset()
             prev_ball_found = False
             roll_cmd, pitch_cmd = pid.neutral_tilt()
@@ -1213,39 +1363,46 @@ def main() -> None:
                     remaining_path_mm=rem_mm,
                     straight_corridor=straight_ok,
                     has_path_los=los_ok,
+                    allow_unstick=pwm_active and control_active and not plan_in_progress and not now_goal_reached,
                 )
                 roll_cmd, pitch_cmd = out.roll_deg, out.pitch_deg
+                tilt_ref = (out.roll_ref_deg, out.pitch_ref_deg)
+                base_cmd = (out.base_roll_deg, out.base_pitch_deg)
+                pulse_interrupted = pulse_interrupted or out.unstick_cancelled
                 u_along_deg, u_cross_deg = out.u_along_deg, out.u_cross_deg
                 stall_boost = out.stall_boost
         elif (not det.found) and control_active:
-            # Hold last braking/tilt command across brief (<failsafe_timeout_ms) blur dropouts
-            roll_cmd, pitch_cmd = last_roll_cmd, last_pitch_cmd
+            roll_cmd, pitch_cmd = dropout_command
+            tilt_ref, base_cmd = last_tilt_ref, last_base_cmd
+
+        if det.found and active_wp is None:
+            pulse_interrupted = pid.abort_unstick() or pulse_interrupted
+        if failures_before < 6 <= pid.unstick_failures:
+            _solver_toast("UNSTICK | 6 attempts failed, still trying", "amber")
+        if pulse_interrupted:
+            roll_cmd, pitch_cmd = pid.neutral_tilt()
+            tilt_ref, base_cmd = (0.0, 0.0), None
+            u_along_deg, u_cross_deg = 0.0, 0.0
+        if failsafe and pid.tilt_feedback:
+            pid.tilt_feedback = False
+            tilt_feedback_var.set(False)
+            _solver_toast("TILT FEEDBACK OFF | failsafe", "amber")
+        if not failsafe:
+            has_reference = pwm_active and control_active and base_cmd is not None
+            corrected_cmd = apply_tilt_feedback(
+                tilt_ref if has_reference else None, (roll_cmd, pitch_cmd) if base_cmd is None else base_cmd, dt_s,
+                integrate=det.found,
+            )
+            if base_cmd is not None:
+                roll_cmd, pitch_cmd = corrected_cmd
         t5 = time.perf_counter()
 
-        seq: Optional[int] = None
-        if pwm_active:
-            # 1-in-flight ACK pacing for Enrico ESP32: vision/PID run at full 60 Hz,
-            # while UART never overruns the ESP32 50 Hz LEDC update (~30-40 ms) queue.
-            safety_override = (not control_active) or bool(failsafe)
-            use_pacing = isinstance(actuator, EnricoESP32Actuator) and cfg.actuator.use_seq_ack
-            can_send = (
-                safety_override
-                or (not use_pacing)
-                or (in_flight_seq is None)
-                or ((t5 - last_uart_send_t) >= UART_INFLIGHT_TIMEOUT_S)
-            )
-            if can_send:
-                if cfg.actuator.use_seq_ack:
-                    seq_counter += 1
-                    seq = seq_counter
-                if safety_override:
-                    nr, np_ = pid.neutral_tilt()
-                    actuator.send_tilt(nr, np_, seq=seq)
-                else:
-                    actuator.send_tilt(roll_cmd, pitch_cmd, seq=seq)
-                last_uart_send_t = time.perf_counter()
-                if use_pacing and seq is not None:
-                    in_flight_seq = seq
+        # A pulse edge must reach the UART immediately, even while the preceding command awaits ACK.
+        safety_override = (not control_active) or bool(failsafe)
+        cmd_sent = send_tilt_command(
+            pid.neutral_tilt() if safety_override else (roll_cmd, pitch_cmd), t5,
+            urgent=safety_override or unstick_before != pid.unstick_state,
+        )
         t6 = time.perf_counter()
 
         if pwm_active:
@@ -1321,6 +1478,19 @@ def main() -> None:
                 "u_along": round(u_along_deg, 3),
                 "u_cross": round(u_cross_deg, 3),
                 "stall_boost": int(stall_boost and pwm_active and control_active),
+                "filter_mode": cfg.filter.mode,
+                "t_optical_ms": round(captured.optical_ms, 3),
+                "tilt_valid": int(tilt_measured is not None),
+                "roll_meas_deg": round(tilt_measured[0], 3) if tilt_measured is not None else "",
+                "pitch_meas_deg": round(tilt_measured[1], 3) if tilt_measured is not None else "",
+                "roll_ref_deg": round(tilt_ref[0], 3),
+                "pitch_ref_deg": round(tilt_ref[1], 3),
+                "tilt_corr_roll_deg": round(pid.tilt_correction[0], 3),
+                "tilt_corr_pitch_deg": round(pid.tilt_correction[1], 3),
+                "tilt_feedback": int(pid.tilt_feedback),
+                "unstick_state": pid.unstick_state,
+                "unstick_amp_deg": round(pid.unstick_amp_deg, 3),
+                "cmd_sent": int(cmd_sent),
             }
         )
 
@@ -1331,6 +1501,7 @@ def main() -> None:
         last_vy = vy
         last_roll_cmd = roll_cmd
         last_pitch_cmd = pitch_cmd
+        last_tilt_ref, last_base_cmd = tilt_ref, base_cmd
         last_cap_ms = cap_ms
         last_proc_ms = proc_ms
         last_ack_rtt_ms = ack_rtt_ms

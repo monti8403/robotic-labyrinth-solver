@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import List, Optional
@@ -107,6 +108,9 @@ class MazeConfig:
 class FilterConfig:
     lpf_cutoff_hz: float = 4.5
     max_jump_mm: float = 25.0
+    mode: str = "ema"  # "ema" | "kalman"
+    kalman_sigma_r_mm: float = 0.03
+    kalman_sigma_a_mm_s2: float = 50.0
 
 
 @dataclass
@@ -146,6 +150,35 @@ class ControlConfig:
     goal_brake_zone_mm: float = 35.0
     geofence_margin_mm: float = 25.0
     failsafe_timeout_ms: float = 500.0
+    tilt_ki_per_s: float = 2.0
+    tilt_correction_limit_deg: float = 2.0
+    tilt_deadzone_deg: float = 0.3
+    tilt_ref_delay_s: float = 0.12
+    unstick_pulses: bool = False
+    unstick_amplitudes_deg: List[float] = field(default_factory=lambda: [3.0, 4.0, 5.0])
+    unstick_observe_deg: float = 1.0
+    unstick_pulse_s: float = 0.2
+    unstick_observe_s: float = 0.3
+    unstick_anchor_mm: float = 1.0
+    unstick_stall_s: float = 0.3
+    unstick_release_mm: float = 1.5
+
+    def __post_init__(self) -> None:
+        if not self.unstick_amplitudes_deg or not all(
+            math.isfinite(amplitude) and amplitude > 0.0 for amplitude in self.unstick_amplitudes_deg
+        ):
+            raise ValueError("unstick_amplitudes_deg must contain finite positive amplitudes")
+        if not all(math.isfinite(value) and value > 0.0 for value in (
+            self.unstick_pulse_s, self.unstick_observe_s, self.unstick_stall_s,
+            self.unstick_anchor_mm, self.unstick_release_mm,
+        )):
+            raise ValueError("Unstick durations and distances must be finite and positive")
+        if not math.isfinite(self.unstick_observe_deg) or self.unstick_observe_deg < 0.0:
+            raise ValueError("Unstick observe amplitude must be finite and nonnegative")
+        if not all(math.isfinite(value) and value >= 0.0 for value in (
+            self.tilt_ki_per_s, self.tilt_correction_limit_deg, self.tilt_deadzone_deg, self.tilt_ref_delay_s,
+        )):
+            raise ValueError("Tilt feedback tuning values must be finite and nonnegative")
 
 
 @dataclass

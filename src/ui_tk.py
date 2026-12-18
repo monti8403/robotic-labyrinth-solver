@@ -90,10 +90,15 @@ class CapturedFrame:
     frame: np.ndarray
     t_start: float
     t_end: float
+    capture_time_s: Optional[float] = None
 
     @property
     def capture_ms(self) -> float:
         return (self.t_end - self.t_start) * 1000.0
+
+    @property
+    def optical_ms(self) -> float:
+        return -1.0 if self.capture_time_s is None else (self.t_end - self.capture_time_s) * 1000.0
 
 
 class ThreadedCamera:
@@ -117,7 +122,10 @@ class ThreadedCamera:
             if ok and frame is not None:
                 with self._lock:
                     self._seq += 1
-                    self._latest = CapturedFrame(seq=self._seq, frame=frame, t_start=t0, t_end=t1)
+                    self._latest = CapturedFrame(
+                        seq=self._seq, frame=frame, t_start=t0, t_end=t1,
+                        capture_time_s=getattr(self._cap, "capture_time_s", None),
+                    )
             else:
                 time.sleep(0.005)
 

@@ -333,3 +333,24 @@ Where in the exposure the phone takes the timestamp is not documented.
 **No comparison with `GENERAL WEBCAM` yet.** Its 63.4 ms is one reading from a different tool (`measure_cam_latency.py`). Run `measure_flash_latency.py --camera N` on the same PC and screen. The stopwatch tool gave about 95-127 ms with the phone (5 readable shots of 12, full screen), because its clock only advances after each video redraw.
 
 **Decoder.** On a synthetic 720p stream `imuninn.video.H264Decoder` held back 9 frames; `LowDelayDecoder` holds 0.
+
+## Bench procedure — Kalman, optical tilt feedback and unstick pulses
+
+1. Remove the ball, open SW1 and keep PWM off. Mount the iPhone in its run position and keep the same lens, format, framing and marker settings for all runs. On a second phone, start phyphox **Acceleration with g** and enable remote access. From this worktree run `python -m tools.camera_tilt --phyphox http://PHONE-IP:8080`. The probe defaults to `config/phone_config.json`. Use `--config` for the same preset as the solver, or `--phone usb|IP` / `--camera INDEX` for a video source override.
+2. Keep the second phone face up with its top toward the top of the image for the first eight captures. In each pose hold the plate still within its free play and press Space with four fresh markers. Follow the prompts for reference rest, top, bottom, left, right, both diagonal tilts and rest again. For the ninth capture, rotate the phone in-plane by 180° while leaving it face up. The camera accounts for any change of the plate pose during the flip. The tool fits height on CSV pose indices 1–4 and checks indices 5–7. Keep the CSV with the generated `config/tilt_calibration.json`. A new JSON is saved only with nine poses, a single frame size, and every held-out axis error at or below 0.5°.
+3. Use `python -m src.main --config config/phone_config.json` with the bench port and calibrated firmware selected. Keep PWM off while checking marker lock, the wall overlay and the signed tilt telemetry. Use the same maze layout, marked start position, goal and path-frame settings across runs. Reset to the marked start with PWM off between attempts. Arm manually after clearing the plate area. Stop with Space or SW1 if the ball leaves the intended route, feedback trips, or the plate moves unexpectedly.
+4. Run **A ×3** with all three checkboxes off, **C ×3** with all three on, then **B ×3** with only Kalman on. For C, confirm valid tilt in the GUI before arming, and record any feedback auto-off reason. For each run preserve its CSV and record time to goal, stopped time using a common displacement criterion, breakaway peaks, replans and failsafes. Use `cmd_sent` with the command and pulse columns to distinguish UART writes from control evaluations.
+
+| Mode / trial | CSV | Time to goal (s) | Stopped time (s) | Peak breakaway speed (mm/s) | Replans / failsafes / notes |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| A1 | | | | | |
+| A2 | | | | | |
+| A3 | | | | | |
+| C1 | | | | | |
+| C2 | | | | | |
+| C3 | | | | | |
+| B1 | | | | | |
+| B2 | | | | | |
+| B3 | | | | | |
+
+**Kalman defaults (provisional).** Offline replay of `closedloop_enrico_20261218_162258.csv`: second differences of the raw position while the ball was stopped give a white noise of 0.020-0.028 mm, so `kalman_sigma_r_mm` is 0.03. With `kalman_sigma_a_mm_s2` 50 the velocity lags a non-causal local quadratic fit by about 26 ms (logged EMA about 40 ms), and the speed RMS while stopped is 1.5 mm/s (EMA 1.2 mm/s). The ball moved for only a few seconds of that run. No ground-truth velocity is available.

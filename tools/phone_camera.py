@@ -75,6 +75,7 @@ class PhoneCapture:
         self._closed = threading.Event()
         self._dev_lock = threading.Lock()
         self.locks_enabled = False
+        self.capture_time_s: Optional[float] = None
         self.arrival_ms = self.decoded_ms = float("nan")
         if target == "usb":
             # The forwarded port is TCP only, so every stream goes through the WebSocket.
@@ -134,6 +135,7 @@ class PhoneCapture:
                 self._decoder = LowDelayDecoder()
             for t_device, image in self._decoder.decode(sample.data, sample.header.device_time_ns):
                 t_capture = self.dev.to_pc_time_ns(t_device)
+                self.capture_time_s = t_capture / 1e9
                 self.decoded_ms = (time.perf_counter_ns() - t_capture) / 1e6
                 self.arrival_ms = (t_arrival - t_capture) / 1e6
                 return True, image

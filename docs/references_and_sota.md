@@ -22,6 +22,16 @@ This document provides **verified, primary bibliographic references** for every 
 
 ---
 
+The optional steady-state position/velocity filter in pipeline stage 6 uses the
+discrete algebraic Riccati equation with $F=\begin{bmatrix}1&\Delta t\\0&1\end{bmatrix}$,
+$H=[1,0]$, $Q=\sigma_a^2gg^\top$ for $g=[\Delta t^2/2,\Delta t]^\top$ (piecewise-constant
+random acceleration), and $R=\sigma_r^2$. The stabilizing solution gives
+$r=(4+\lambda-\sqrt{8\lambda+\lambda^2})/4$ for
+$\lambda=\sigma_a\Delta t^2/\sigma_r$, and the gain is
+$K=[1-r^2,\ 2(1-r)^2/\Delta t]^\top$. With variable frame timing the code evaluates
+the fixed-period solution at the current interval. The tests compare the closed form
+with covariance iteration at two fixed frame periods.
+
 ## 2. Algorithmic Complexity Corrections (Replacing D2 Table 7)
 
 For Delivery 3, the complexity table must state exact textbook asymptotic bounds on a 2D 8-connected grid graph with $V = N^2$ vertices and $E \le 8V$ edges:

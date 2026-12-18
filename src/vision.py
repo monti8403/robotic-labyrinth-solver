@@ -76,8 +76,45 @@ class FirstOrderLowPassFilter:
         return fx, fy, vx, vy
 
 
+class SteadyStateKalmanFilter:
+    """Constant-velocity position and velocity estimate on each image axis."""
+
+    def __init__(self, sigma_r_mm: float = 0.03, sigma_a_mm_s2: float = 50.0) -> None:
+        if not (math.isfinite(sigma_r_mm) and sigma_r_mm > 0
+                and math.isfinite(sigma_a_mm_s2) and sigma_a_mm_s2 > 0):
+            raise ValueError("Kalman noise standard deviations must be finite and positive")
+        self.sigma_r_mm = sigma_r_mm
+        self.sigma_a_mm_s2 = sigma_a_mm_s2
+        self.reset()
+
+    def reset(self) -> None:
+        self._pos: Optional[Tuple[float, float]] = None
+        self._vel = (0.0, 0.0)
+        self._gap_s = 0.0
+
+    def gains(self, dt_s: float) -> Tuple[float, float]:
+        # Algebraic Riccati solution for piecewise-constant random acceleration.
+        lam = self.sigma_a_mm_s2 * dt_s**2 / self.sigma_r_mm
+        # Compute 1-r directly to avoid cancellation at large lambda or small dt.
+        delta = 2.0 * lam / (math.sqrt(8.0 * lam + lam**2) + lam)
+        return delta * (2.0 - delta), 2.0 * delta**2 / dt_s
+
+    def update(self, x_mm: float, y_mm: float, dt_s: float) -> Tuple[float, float, float, float]:
+        if self._pos is None or dt_s <= 1e-6:
+            self._pos = (x_mm, y_mm)
+            self._vel = (0.0, 0.0)
+            return x_mm, y_mm, 0.0, 0.0
+        alpha, velocity_gain = self.gains(dt_s)
+        vx, vy = self._vel
+        px, py = self._pos[0] + dt_s * vx, self._pos[1] + dt_s * vy
+        ex, ey = x_mm - px, y_mm - py
+        self._pos = (px + alpha * ex, py + alpha * ey)
+        self._vel = (vx + velocity_gain * ex, vy + velocity_gain * ey)
+        return (*self._pos, *self._vel)
+
+
 def step_ball_filter(
-    lpf: FirstOrderLowPassFilter,
+    lpf: Union[FirstOrderLowPassFilter, SteadyStateKalmanFilter],
     found: bool,
     x_mm: float,
     y_mm: float,
@@ -85,9 +122,16 @@ def step_ball_filter(
     prev_found: bool,
     max_dt_s: float = 0.25,
 ) -> Tuple[float, float, float, float]:
-    """Update LPF on a new frame, resetting on re-acquisition after any missed frame
-    or large frame gap so brief tracking losses never produce false velocity spikes.
-    """
+    """Hold position while missing and apply the active filter's gap policy."""
+    if isinstance(lpf, SteadyStateKalmanFilter):
+        gap_s = lpf._gap_s + dt_s
+        if gap_s > 0.1 + 1e-12:
+            lpf.reset()
+        if found:
+            lpf._gap_s = 0.0
+            return lpf.update(x_mm, y_mm, gap_s)
+        lpf._gap_s = gap_s if lpf._pos is not None else 0.0
+        return (*(lpf._pos or (0.0, 0.0)), 0.0, 0.0)
     if not found:
         return (lpf._pos[0], lpf._pos[1], 0.0, 0.0) if lpf._pos is not None else (0.0, 0.0, 0.0, 0.0)
     if (not prev_found) or (dt_s > max_dt_s):

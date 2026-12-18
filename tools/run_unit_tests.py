@@ -8,11 +8,15 @@ Usage:
 from __future__ import annotations
 
 import csv
+import importlib.util
 import json
 import math
+import subprocess
 import sys
 import tempfile
 import time
+from collections import deque
+from dataclasses import asdict
 from pathlib import Path
 
 import cv2
@@ -33,6 +37,7 @@ from src.vision import (
     BallDetection,
     BallJumpGate,
     FirstOrderLowPassFilter,
+    SteadyStateKalmanFilter,
     VisionPipeline,
     save_image_unicode,
     step_ball_filter,
@@ -1133,6 +1138,315 @@ def test_phone_config_and_camera_compat() -> None:
     print("[PASS] CameraConfig, phone_config.json, >140 mm/s soft brake & ball-shadow filter verified")
 
 
+def test_steady_state_kalman() -> None:
+    sigma_r, sigma_a = 0.12, 100.0
+    kalman = SteadyStateKalmanFilter(sigma_r_mm=sigma_r, sigma_a_mm_s2=sigma_a)
+    for dt in (1 / 60, 0.048):
+        transition = np.array([[1.0, dt], [0.0, 1.0]])
+        acceleration = np.array([0.5 * dt**2, dt])
+        process_cov = sigma_a**2 * np.outer(acceleration, acceleration)
+        posterior_cov = np.eye(2)
+        for _ in range(300):
+            prior_cov = transition @ posterior_cov @ transition.T + process_cov
+            gain = prior_cov[:, 0] / (prior_cov[0, 0] + sigma_r**2)
+            posterior_cov = prior_cov - np.outer(gain, prior_cov[0, :])
+        np.testing.assert_allclose(kalman.gains(dt), gain, rtol=1e-10)
+        kalman.reset()
+        for i in range(80):
+            t = i * dt
+            state = kalman.update(10 + 35 * t, 3 - 25 * t, dt)
+        np.testing.assert_allclose(state, (10 + 35 * t, 3 - 25 * t, 35, -25), atol=1e-8)
+
+    def step(found, elapsed, dt, prev_found):
+        return step_ball_filter(kalman, found, 10 + 35 * elapsed, 3 - 25 * elapsed, dt, prev_found)
+
+    step(False, t + 0.05, 0.05, True)
+    t += 0.10
+    np.testing.assert_allclose(step(True, t, 0.05, False), (10 + 35 * t, 3 - 25 * t, 35, -25), atol=1e-8)
+    for i in range(2):
+        t += 0.04
+        step(False, t, 0.04, i == 0)
+    t += 0.04
+    assert step(True, t, 0.04, False) == (10 + 35 * t, 3 - 25 * t, 0.0, 0.0)
+    t += 0.12
+    assert step(True, t, 0.12, True) == (10 + 35 * t, 3 - 25 * t, 0.0, 0.0)
+    print("[PASS] Steady-state Kalman vs. Riccati at 60 Hz and 48 ms, unbiased ramps and gap handling")
+
+
+def test_default_control_replay() -> None:
+    old_source = subprocess.check_output(["git", "show", "acb0c7c:src/control.py"], cwd=ROOT)
+    with tempfile.TemporaryDirectory() as tmp:
+        old_path = Path(tmp) / "control.py"
+        old_path.write_bytes(old_source)
+        spec = importlib.util.spec_from_file_location("src.control_acb0c7c", old_path)
+        assert spec is not None and spec.loader is not None
+        baseline = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = baseline
+        try:
+            spec.loader.exec_module(baseline)
+        finally:
+            del sys.modules[spec.name]
+
+    preset = ROOT / "config/bench_COM3_20261213_194149.json"
+    old = baseline.DecoupledDualPID(SystemConfig.load(preset).control)
+    cfg = SystemConfig.load(preset)
+    new = DecoupledDualPID(cfg.control)
+    assert cfg.filter.mode == "ema" and not new.tilt_feedback and not cfg.control.unstick_pulses
+    prev_target = None
+    tangent = None
+    compared = boosted = 0
+    archive = ROOT / "docs/bench_data/closedloop_enrico_20261213_194149_first_goal.csv"
+    with archive.open(newline="") as stream:
+        for row in csv.DictReader(stream):
+            if row["failsafe"] == "1" or row["replan_event"] == "1":
+                old.reset(reset_backlash=False)
+                new.reset(reset_backlash=False)
+                prev_target = tangent = None
+            if row["ball_found"] == "0":
+                old.interrupt_standstill()
+                new.interrupt_standstill()
+                continue
+            target = (float(row["wp_x_mm"]), float(row["wp_y_mm"]))
+            if target == (-1.0, -1.0) or row["failsafe"] == "1":
+                continue
+            pos = (float(row["x_filt_mm"]), float(row["y_filt_mm"]))
+            vel = (float(row["vx_mm_s"]), float(row["vy_mm_s"]))
+            goal = (float(row["goal_x_mm"]), float(row["goal_y_mm"]))
+            aim = (target[0] - pos[0], target[1] - pos[1])
+            # shortcut: the CSV omits planner geometry, use the same local carrot approximation in both controllers.
+            if prev_target is not None and math.dist(prev_target, target) > 0.05:
+                tangent = (target[0] - prev_target[0], target[1] - prev_target[1])
+            path_tangent = tangent or aim
+            denom = math.hypot(*aim) * math.hypot(*path_tangent)
+            straight = denom > 0 and np.dot(aim, path_tangent) / denom >= math.cos(math.radians(20))
+            remaining = 0.0 if row["goal_reached"] == "1" else math.dist(pos, goal)
+            dt = float(row["dt_ms"]) / 1000
+            args = (target, pos, vel, dt, path_tangent, remaining, straight, row["has_path_los"] == "1")
+            want = asdict(old.update(*args))
+            current = new.update(*args)
+            got = asdict(current)
+            got["roll_deg"], got["pitch_deg"] = new.apply_tilt_feedback(
+                (current.roll_ref_deg, current.pitch_ref_deg), (current.base_roll_deg, current.base_pitch_deg), None, dt
+            )
+            for name, value in want.items():
+                actual = got[name]
+                if isinstance(value, float):
+                    assert float(actual).hex() == value.hex(), (row["t_s"], name, actual, value)
+                else:
+                    assert actual == value, (row["t_s"], name, actual, value)
+            boosted += int(got["stall_boost"])
+            compared += 1
+            prev_target = target
+    assert compared > 2000 and boosted > 0
+    print(f"[PASS] All legacy outputs match acb0c7c bit for bit on {compared} CSV rows "
+          f"({boosted} replay boost frames, unlogged path geometry estimated)")
+
+
+def test_delayed_tilt_feedback() -> None:
+    cfg = SystemConfig().control
+    clock_hz = 600
+    for update_ticks, command_ticks in ((6, 6), (10, 24)):
+        pid = DecoupledDualPID(cfg)
+        pid.tilt_feedback = True
+        commands = deque([(0.0, 0.0)] * 72)
+        measured = pending = sent = (0.0, 0.0)
+        max_corr = 0.0
+        for reference in ((3.0, -2.0), (-3.0, 2.0)):
+            samples = []
+            for tick in range(4 * clock_hz):
+                delayed = commands.popleft()
+                measured = tuple(max(u - 1.5, min(u + 1.5, tilt)) for u, tilt in zip(delayed, measured))
+                if tick % update_ticks == 0:
+                    pending = pid.apply_tilt_feedback(reference, reference, measured, update_ticks / clock_hz)
+                    max_corr = max(max_corr, *map(abs, pid.tilt_correction))
+                if tick % command_ticks == 0:
+                    sent = pending
+                commands.append(sent)
+                samples.append(measured)
+            error = max(abs(ref - meas) for ref, meas in zip(reference, measured))
+            tail_p2p = float(np.ptp(samples[-clock_hz:], axis=0).max())
+            print(f"  3 deg play / 120 ms delay, ki={cfg.tilt_ki_per_s:g} /s, "
+                  f"{clock_hz // update_ticks} Hz / {1000 * command_ticks / clock_hz:g} ms send, "
+                  f"ref {reference}: error {error:.3f} deg, last-second p-p {tail_p2p:.3f} deg")
+            assert error <= cfg.tilt_deadzone_deg + 0.03 and tail_p2p < 0.03
+            assert pid.tilt_feedback and pid.tilt_feedback_fault is None
+        assert 1.0 < max_corr <= cfg.tilt_correction_limit_deg
+        print(f"  Peak correction: {max_corr:.3f} deg")
+    print("[PASS] Tilt feedback settles through reversal at both command cadences")
+
+
+def test_tilt_feedback_auto_off() -> None:
+    cfg = SystemConfig().control
+    zero = (0.0, 0.0)
+    ref = (1.0, -1.0)
+    for failure, meas, early_steps in (
+        ("missing markers", None, 50),
+        ("excessive tilt", (0.0, 9.01), 0),
+        ("tracking mismatch", (-3.1, 0.0), 150),
+    ):
+        pid = DecoupledDualPID(cfg)
+        pid.tilt_feedback = True
+        for _ in range(25):
+            pid.apply_tilt_feedback(ref, ref, zero, 0.01)
+        initial = pid.tilt_correction
+        assert initial[0] > 0.1
+        for _ in range(early_steps):
+            pid.apply_tilt_feedback(ref, ref, meas, 0.01)
+        assert pid.tilt_feedback, failure
+        if meas is None:
+            assert pid.tilt_correction == initial
+        before = pid.tilt_correction[0]
+        pid.apply_tilt_feedback(ref, ref, meas, 0.01)
+        assert not pid.tilt_feedback and pid.tilt_feedback_fault, failure
+        assert 0 < pid.tilt_correction[0] <= before, (failure, pid.tilt_correction)
+        previous = abs(pid.tilt_correction[0])
+        for _ in range(30):
+            pid.apply_tilt_feedback(ref, ref, zero, 0.01)
+            current = abs(pid.tilt_correction[0])
+            assert current <= previous, failure
+            previous = current
+        assert pid.tilt_correction == zero, failure
+        pid.reset()
+        assert pid.tilt_correction == zero and pid.tilt_feedback_fault is None
+
+    pid.tilt_feedback = True
+    for _ in range(40):
+        cmd = pid.apply_tilt_feedback((2.0, 0.0), (6.0, 0.0), zero, 0.01)
+        assert cmd == (6.0, 0.0) and pid.tilt_correction == zero
+    print("[PASS] Tilt feedback auto-off thresholds, smooth ramp-down, reset and saturation anti-windup")
+
+
+def test_unstick_pulses() -> None:
+    cfg = SystemConfig.load(ROOT / "config/bench_COM3_20261213_194149.json").control
+    cfg.unstick_pulses = True
+    pid = DecoupledDualPID(cfg)
+    dt = 0.02
+
+    def step(x=100.0, y=50.0, tangent=(1.0, 0.0), remaining=100.0, allowed=True):
+        out = pid.update((132.0, 60.0), (x, y), (30.0, 0.0), dt, tangent, remaining, True, allow_unstick=allowed)
+        assert not out.stall_boost
+        return out
+
+    phases = []
+    amp_sequence = []
+    for frame in range(180):
+        out = step(y=50.0 + (0.4 if frame % 2 else -0.4))
+        state = pid.unstick_state
+        if state == 0:
+            continue
+        assert abs(out.u_cross_deg) > 0
+        if not phases or phases[-1][0] != state:
+            phases.append((state, 0))
+            if state == 1:
+                amp_sequence.append(pid.unstick_amp_deg)
+        phases[-1] = (state, phases[-1][1] + 1)
+        commanded = pid.unstick_amp_deg if state == 1 else cfg.unstick_observe_deg
+        assert math.isclose(out.u_along_deg, commanded), (state, out)
+        if len(amp_sequence) == 1 and phases[-1] == (1, 1):
+            assert frame == 15
+            stalled_integral = pid._vel_int_along
+        assert pid._vel_int_along == stalled_integral
+        if len(amp_sequence) >= 7:
+            break
+    assert amp_sequence == [3.0, 4.0, 5.0, 5.0, 5.0, 5.0, 5.0]
+    assert phases[:-1] == [(1, 10), (2, 15)] * 6 and pid.unstick_failures == 6, phases
+
+    step(x=99.0, y=54.0)
+    assert pid.unstick_state == 1, "Lateral and backward displacement cannot release the pulse"
+    step(x=101.49)
+    assert pid.unstick_state == 1
+    step(x=101.5)
+    assert pid.unstick_state == 0 and pid._vel_int_along == 0.0
+
+    for kwargs in ({"tangent": None}, {"remaining": 20.0}, {"allowed": False}):
+        for _ in range(30):
+            step(**kwargs)
+            assert pid.unstick_state == 0, kwargs
+    cfg.path_frame_control = False
+    for _ in range(30):
+        step()
+        assert pid.unstick_state == 0
+    cfg.path_frame_control = True
+    for _ in range(25):
+        pulse = step()
+        if pid.unstick_state == 1:
+            break
+    assert pid.unstick_state == 1
+    ref, observed = (1.0, -1.0), (0.0, 0.0)
+    pid.tilt_feedback = True
+    for _ in range(20):
+        pid.apply_tilt_feedback(ref, ref, observed, 0.01)
+        assert pid.tilt_correction == observed
+    last_command = (pulse.roll_deg, pulse.pitch_deg)
+    assert pid.ball_dropout_tilt(last_command) == pid.neutral_tilt() and pid.unstick_state == 0
+    assert pid.ball_dropout_tilt(last_command) == last_command
+    for _ in range(25):
+        pid.apply_tilt_feedback(ref, ref, observed, 0.01)
+        assert pid.tilt_correction == observed
+    for _ in range(2):
+        pid.apply_tilt_feedback(ref, ref, observed, 0.01)
+    assert pid.tilt_correction[0] > 0.0
+    pid.reset()
+    for _ in range(15):
+        step()
+    assert pid.unstick_state == 0
+    for _ in range(15):
+        step(x=101.01)
+        assert pid.unstick_state == 0
+    step(x=101.01)
+    assert pid.unstick_state == 1
+    out = step(x=101.01, remaining=20.0)
+    assert out.unstick_cancelled and pid.unstick_state == 0
+    print("[PASS] Unstick timing, 3/4/5 deg escalation, retries, release, gating, dropout neutral and feedback freeze")
+
+
+def test_unstick_ball_simulation() -> None:
+    """Delayed along-path command, 1 deg rolling resistance, no servo play or wall contact."""
+    clock_hz = 600
+    for update_ticks, command_ticks in ((6, 6), (10, 24)):
+        for static_deg in (2.0, 3.0, 4.0):
+            outcomes = []
+            for unstick in (True, False):
+                cfg = SystemConfig.load(ROOT / "config/bench_COM3_20261213_194149.json").control
+                cfg.unstick_pulses = unstick
+                pid = DecoupledDualPID(cfg)
+                commands = deque([0.0] * 90)
+                x = v = peak = sent = pending = 0.0
+                sent_at = -command_ticks
+                release_step = None
+                for tick in range(15 * clock_hz):
+                    actual_tilt = commands.popleft()
+                    pulse_edge = False
+                    if tick % update_ticks == 0:
+                        previous_state = pid.unstick_state
+                        out = pid.update((x + 32, 0), (x, 0), (v, 0), update_ticks / clock_hz, (1, 0), 100.0, True)
+                        pending = out.u_along_deg
+                        pulse_edge = pid.unstick_state != previous_state
+                    if pulse_edge or tick - sent_at >= command_ticks:
+                        sent = pending
+                        sent_at = tick
+                    commands.append(sent)
+                    if v > 0.0 or actual_tilt > static_deg:
+                        v = max(0.0, v + 122.3 * (actual_tilt - 1.0) / clock_hz)
+                        x += v / clock_hz
+                        if release_step is None:
+                            release_step = tick
+                    if release_step is not None:
+                        peak = max(peak, v)
+                        if tick - release_step >= clock_hz // 2:
+                            break
+                outcomes.append((release_step, peak))
+            assert outcomes[0][0] is not None
+            assert (outcomes[1][0] is None) == (static_deg == 4.0)
+            summaries = [
+                f"{peak:.1f} mm/s, release at {step / clock_hz:.2f} s" if step is not None else "no breakaway in 15 s"
+                for step, peak in outcomes
+            ]
+            print(f"  {clock_hz // update_ticks} Hz / {1000 * command_ticks / clock_hz:g} ms send, "
+                  f"threshold {static_deg:g} deg: pulses {summaries[0]}, x3 boost {summaries[1]}")
+    print("[PASS] Ball simulation with 150 ms delay, peak over first 0.5 s after breakaway")
+
+
 if __name__ == "__main__":
     test_closed_form_ik()
     test_synthetic_vision_and_planner()
@@ -1158,4 +1472,10 @@ if __name__ == "__main__":
     test_path_rebound()
     test_goal_recovery()
     test_phone_config_and_camera_compat()
+    test_steady_state_kalman()
+    test_default_control_replay()
+    test_delayed_tilt_feedback()
+    test_tilt_feedback_auto_off()
+    test_unstick_pulses()
+    test_unstick_ball_simulation()
     print("\nALL UNIT TESTS PASSED.")

@@ -11,6 +11,7 @@ during waypoint transitions, with conditional-integration anti-windup and ±tilt
 from __future__ import annotations
 
 import math
+from collections import deque
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
@@ -28,6 +29,11 @@ class ControlOutput:
     u_along_deg: float = 0.0
     u_cross_deg: float = 0.0
     stall_boost: bool = False
+    roll_ref_deg: float = 0.0
+    pitch_ref_deg: float = 0.0
+    base_roll_deg: float = 0.0
+    base_pitch_deg: float = 0.0
+    unstick_cancelled: bool = False
 
 
 class SingleAxisPID:
@@ -202,7 +208,12 @@ class DecoupledDualPID:
         self._vel_int_y = 0.0
         self._prev_ev_x = 0.0
         self._prev_ev_y = 0.0
+        self.unstick_state = 0
+        self._unstick_cooldown_s = 0.0
+        self._unstick_ended = False
         self._reset_path_frame()
+        self.tilt_feedback = False
+        self._reset_tilt_feedback()
         self._still_time_s = 0.0
         self._was_stalled = False
         self.backlash_roll = BacklashCompensator(cfg.backlash_roll_deg, cfg.backlash_hysteresis_deg, cfg.backlash_ramp_deg)
@@ -212,6 +223,7 @@ class DecoupledDualPID:
         self.backlash_pitch.reset(cfg.pitch_trim_deg)
 
     def _reset_path_frame(self) -> None:
+        self.abort_unstick()
         self._vel_int_along = 0.0
         self._prev_ev_along = 0.0
         self._vel_int_cross = 0.0
@@ -229,6 +241,7 @@ class DecoupledDualPID:
         self._prev_ev_x = 0.0
         self._prev_ev_y = 0.0
         self._reset_path_frame()
+        self._reset_tilt_feedback()
         self._still_time_s = 0.0
         self._was_stalled = False
         if reset_backlash:
@@ -259,6 +272,97 @@ class DecoupledDualPID:
     def neutral_tilt(self) -> Tuple[float, float]:
         """Return software-leveled neutral (roll_trim_deg, pitch_trim_deg)."""
         return (self.cfg.roll_trim_deg, self.cfg.pitch_trim_deg)
+
+    def _reset_tilt_feedback(self) -> None:
+        self.tilt_correction = (0.0, 0.0)
+        self.tilt_feedback_fault: Optional[str] = None
+        self._tilt_refs: deque[Tuple[float, Tuple[float, float]]] = deque()
+        self._tilt_time_s = 0.0
+        self.tilt_missing_s = 0.0
+        self._tilt_mismatch_s = 0.0
+        self._tilt_ramp_s = 0.0
+
+    def apply_tilt_feedback(
+        self,
+        reference: Optional[Tuple[float, float]],
+        base_command: Tuple[float, float],
+        measured: Optional[Tuple[float, float]],
+        dt_s: float,
+        *,
+        integrate: bool = True,
+    ) -> Tuple[float, float]:
+        """Apply bounded integral correction after trim and backlash compensation."""
+        lim = abs(self.cfg.tilt_max_deg)
+        dt_s = max(0.0, dt_s)
+        if self._unstick_ended:
+            self._unstick_ended = False
+        elif not self.unstick_state:
+            self._unstick_cooldown_s = max(0.0, self._unstick_cooldown_s - dt_s)
+        frozen = self.unstick_state != 0 or self._unstick_cooldown_s > 1e-12
+
+        cr, cp = self.tilt_correction
+        if self.tilt_feedback:
+            self._tilt_ramp_s = 0.3
+            self.tilt_feedback_fault = None
+            if measured is not None and not all(math.isfinite(angle) for angle in measured):
+                measured = None
+            self.tilt_missing_s = self.tilt_missing_s + dt_s if measured is None else 0.0
+            if (
+                reference is not None and not self.unstick_state and measured is not None
+                and max(abs(r - m) for r, m in zip(reference, measured)) > 4.0
+            ):
+                self._tilt_mismatch_s += dt_s
+            else:
+                self._tilt_mismatch_s = 0.0
+
+            if self.tilt_missing_s > 0.5 + 1e-12:
+                self.tilt_feedback_fault = "markers missing"
+            elif measured is not None and max(map(abs, measured)) > 9.0:
+                self.tilt_feedback_fault = "measured tilt exceeds 9 deg"
+            elif self._tilt_mismatch_s > 1.5 + 1e-12:
+                self.tilt_feedback_fault = "tilt error exceeds 4 deg"
+
+            if self.tilt_feedback_fault is not None:
+                self.tilt_feedback = False
+                self._tilt_refs.clear()
+                self.tilt_missing_s = self._tilt_mismatch_s = 0.0
+            elif reference is None:
+                self._tilt_refs.clear()
+            else:
+                self._tilt_time_s += dt_s
+                cutoff = self._tilt_time_s - max(0.0, self.cfg.tilt_ref_delay_s)
+                self._tilt_refs.append((self._tilt_time_s, reference))
+                while len(self._tilt_refs) > 1 and self._tilt_refs[1][0] <= cutoff + 1e-12:
+                    self._tilt_refs.popleft()
+                stamp, delayed = self._tilt_refs[0]
+                if integrate and measured is not None and not frozen and stamp <= cutoff + 1e-12:
+                    corr_lim = abs(self.cfg.tilt_correction_limit_deg)
+                    corrected = []
+                    for base, corr, ref, obs in zip(base_command, (cr, cp), delayed, measured):
+                        error = ref - obs
+                        if abs(error) > abs(self.cfg.tilt_deadzone_deg):
+                            change = max(0.0, self.cfg.tilt_ki_per_s) * error * dt_s
+                            # Keep only the increment that fits, while allowing unwind at saturation.
+                            headroom = max(0.0, lim - base - corr) if change > 0.0 else min(0.0, -lim - base - corr)
+                            change = min(change, headroom) if change > 0.0 else max(change, headroom)
+                            corr = max(-corr_lim, min(corr_lim, corr + change))
+                        corrected.append(corr)
+                    cr, cp = corrected
+        else:
+            self._tilt_refs.clear()
+            self.tilt_missing_s = self._tilt_mismatch_s = 0.0
+            if self._tilt_ramp_s > 0.0:
+                remaining = max(0.0, self._tilt_ramp_s - dt_s)
+                scale = remaining / self._tilt_ramp_s
+                cr, cp = cr * scale, cp * scale
+                self._tilt_ramp_s = remaining
+
+        self.tilt_correction = (cr, cp)
+        roll, pitch = base_command
+        return (
+            max(-lim, min(lim, roll + cr if cr else roll)),
+            max(-lim, min(lim, pitch + cp if cp else pitch)),
+        )
 
     def _update_cascade_vel(
         self,
@@ -359,6 +463,61 @@ class DecoupledDualPID:
         """A missing measurement interrupts the boost timer without discarding the integral."""
         self._path_still_s = 0.0
 
+    def abort_unstick(self) -> bool:
+        was_active = self.unstick_state != 0
+        if was_active:
+            self._unstick_cooldown_s = 0.25
+            self._unstick_ended = True
+        self.unstick_state = 0
+        self.unstick_amp_deg = 0.0
+        self.unstick_failures = 0
+        self._unstick_anchor: Optional[Tuple[float, float]] = None
+        self._unstick_tangent = (0.0, 0.0)
+        self._unstick_elapsed_s = 0.0
+        return was_active
+
+    def ball_dropout_tilt(self, last_command: Tuple[float, float]) -> Tuple[float, float]:
+        self.interrupt_standstill()
+        return self.neutral_tilt() if self.abort_unstick() else last_command
+
+    def _update_unstick(
+        self, pos: Tuple[float, float], tangent: Tuple[float, float], dt_s: float
+    ) -> bool:
+        """Advance the pulse sequence and report whether to hold the along integral."""
+        cfg = self.cfg
+        eps = 1e-12
+        if self.unstick_state and self._unstick_anchor is not None:
+            dx, dy = pos[0] - self._unstick_anchor[0], pos[1] - self._unstick_anchor[1]
+            tx, ty = self._unstick_tangent
+            if dx * tx + dy * ty >= cfg.unstick_release_mm:
+                self.abort_unstick()
+                self._unstick_anchor = pos
+                self._vel_int_along = 0.0
+                return True
+            self._unstick_elapsed_s += dt_s
+            if self.unstick_state == 1 and self._unstick_elapsed_s + eps >= cfg.unstick_pulse_s:
+                self.unstick_state = 2
+                self.unstick_amp_deg = cfg.unstick_observe_deg
+                self._unstick_elapsed_s = 0.0
+            elif self.unstick_state == 2 and self._unstick_elapsed_s + eps >= cfg.unstick_observe_s:
+                self.unstick_failures += 1
+                self.unstick_state = 1
+                level = min(self.unstick_failures, len(cfg.unstick_amplitudes_deg) - 1)
+                self.unstick_amp_deg = cfg.unstick_amplitudes_deg[level]
+                self._unstick_elapsed_s = 0.0
+        elif self._unstick_anchor is None or math.dist(pos, self._unstick_anchor) > cfg.unstick_anchor_mm:
+            self._unstick_anchor = pos
+            self._unstick_elapsed_s = 0.0
+        else:
+            self._unstick_elapsed_s += dt_s
+            if self._unstick_elapsed_s + eps >= cfg.unstick_stall_s:
+                self.unstick_state = 1
+                self.unstick_amp_deg = cfg.unstick_amplitudes_deg[0]
+                self._unstick_anchor = pos
+                self._unstick_tangent = tangent
+                self._unstick_elapsed_s = 0.0
+        return self.unstick_state != 0
+
     @property
     def stall_boost(self) -> bool:
         return self._path_still_s >= 1.0
@@ -373,6 +532,7 @@ class DecoupledDualPID:
         tangent: Tuple[float, float],
         straight_corridor: bool,
         pos_xy_mm: Tuple[float, float],
+        allow_unstick: bool,
     ) -> Tuple[float, float, float, float]:
         """Path-frame velocity cascade (Enrico follow-up 2):
         - Reduces forward drive to zero at overspeed and coasts briefly after a rebound.
@@ -401,8 +561,14 @@ class DecoupledDualPID:
         int_lim = abs(self.cfg.integral_limit)
         db = max(0.0, float(self.cfg.integral_deadband_mm))
 
-        # 1) Always-on standstill detector & 1-step integral release on breakaway
-        if 0.0 < dt_s <= 0.25 and math.hypot(vx, vy) < 5.0:
+        # 1) Standstill and breakaway detection
+        hold_along_integral = False
+        if self.cfg.unstick_pulses:
+            self.interrupt_standstill()
+            self._stall_pos = None
+            if allow_unstick:
+                hold_along_integral = self._update_unstick(pos_xy_mm, (tx, ty), max(0.0, dt_s))
+        elif 0.0 < dt_s <= 0.25 and math.hypot(vx, vy) < 5.0:
             self._path_still_s += dt_s
             if self.stall_boost:
                 self._stall_pos = pos_xy_mm
@@ -426,7 +592,10 @@ class DecoupledDualPID:
         v_ref_cap = v_max if straight_corridor else max(v_min, 0.7 * v_max)
         v_ref_along = max(v_min, min(v_ref_cap, k_pos * e_along))
         ev_along = v_ref_along - v_along
-        if self._stall_pos is None and (self._prev_ev_along * ev_along) < 0.0 and abs(ev_along) > 5.0:
+        if (
+            not hold_along_integral and self._stall_pos is None
+            and (self._prev_ev_along * ev_along) < 0.0 and abs(ev_along) > 5.0
+        ):
             self._vel_int_along *= 0.25
         self._prev_ev_along = ev_along
 
@@ -436,13 +605,17 @@ class DecoupledDualPID:
             ev_int *= 3.0
         proposed = max(-int_lim, min(int_lim, self._vel_int_along + ev_int * dt_s))
         u_unsat = eff_rolling_ff + k_vel * ev_along + k_ivel * proposed
-        if self._coast_s > 0.0:
+        if self.unstick_state:
+            u_along = max(0.0, min(lim, self.unstick_amp_deg))
+        elif self._coast_s > 0.0:
             u_along = 0.0
         else:
             # No reverse drive up to 140 mm/s (preserves backlash & rebound coast);
             # apply gentle capped braking only on runaway breakaway shots (>140 mm/s).
             lo_lim = -min(1.5, 0.015 * (v_along - 140.0)) if v_along > 140.0 else 0.0
-            if lo_lim <= u_unsat <= lim or (u_unsat > lim and ev_along < 0.0) or (u_unsat < lo_lim and ev_along > 0.0):
+            if not hold_along_integral and (
+                lo_lim <= u_unsat <= lim or (u_unsat > lim and ev_along < 0.0) or (u_unsat < lo_lim and ev_along > 0.0)
+            ):
                 self._vel_int_along = proposed
             u_along = max(lo_lim, min(lim, eff_rolling_ff + k_vel * ev_along + k_ivel * self._vel_int_along))
 
@@ -483,6 +656,7 @@ class DecoupledDualPID:
         remaining_path_mm: Optional[float] = None,
         straight_corridor: bool = False,
         has_path_los: bool = True,
+        allow_unstick: bool = True,
     ) -> ControlOutput:
         ex = target_xy_mm[0] - pos_xy_mm[0]
         ey = target_xy_mm[1] - pos_xy_mm[1]
@@ -497,9 +671,14 @@ class DecoupledDualPID:
                 or remaining_path_mm > float(getattr(self.cfg, "goal_brake_zone_mm", 35.0))
             )
         )
+        pulse_eligible = use_pf and self.cfg.unstick_pulses and allow_unstick
+        unstick_cancelled = False
+        if self._unstick_anchor is not None and not pulse_eligible:
+            unstick_cancelled = self.abort_unstick()
         if use_pf:
             ux, uy, u_along, u_cross = self._update_cascade_path_frame(
-                ex, ey, vel_xy_mm_s[0], vel_xy_mm_s[1], dt_s, path_tangent, straight_corridor, pos_xy_mm  # type: ignore[arg-type]
+                ex, ey, vel_xy_mm_s[0], vel_xy_mm_s[1], dt_s, path_tangent, straight_corridor,  # type: ignore[arg-type]
+                pos_xy_mm, pulse_eligible,
             )
             self._vel_int_x = 0.0
             self._vel_int_y = 0.0
@@ -524,12 +703,12 @@ class DecoupledDualPID:
             else:
                 u_along, u_cross = 0.0, 0.0
 
-        roll_deg, pitch_deg = axes_to_tilt(ux, uy, self.cfg.invert_x, self.cfg.invert_y, self.cfg.swap_xy)
-        roll_deg = self.backlash_roll.apply(roll_deg + self.cfg.roll_trim_deg)
-        pitch_deg = self.backlash_pitch.apply(pitch_deg + self.cfg.pitch_trim_deg)
+        roll_ref, pitch_ref = axes_to_tilt(ux, uy, self.cfg.invert_x, self.cfg.invert_y, self.cfg.swap_xy)
+        base_roll = self.backlash_roll.apply(roll_ref + self.cfg.roll_trim_deg)
+        base_pitch = self.backlash_pitch.apply(pitch_ref + self.cfg.pitch_trim_deg)
         lim = abs(self.cfg.tilt_max_deg)
-        roll_deg = max(-lim, min(lim, roll_deg))
-        pitch_deg = max(-lim, min(lim, pitch_deg))
+        roll_deg = max(-lim, min(lim, base_roll))
+        pitch_deg = max(-lim, min(lim, base_pitch))
 
         return ControlOutput(
             roll_deg=roll_deg,
@@ -541,6 +720,11 @@ class DecoupledDualPID:
             u_along_deg=u_along,
             u_cross_deg=u_cross,
             stall_boost=use_pf and self.stall_boost,
+            roll_ref_deg=roll_ref,
+            pitch_ref_deg=pitch_ref,
+            base_roll_deg=base_roll,
+            base_pitch_deg=base_pitch,
+            unstick_cancelled=unstick_cancelled,
         )
 
 
