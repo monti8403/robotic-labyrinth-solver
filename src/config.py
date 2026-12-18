@@ -162,6 +162,9 @@ class ControlConfig:
     unstick_anchor_mm: float = 1.0
     unstick_stall_s: float = 0.3
     unstick_release_mm: float = 1.5
+    unstick_max_failures: int = 0  # 0 = unlimited; >0 stops pulses at same spot (safety)
+    overspeed_brake_mm_s: float = 140.0
+    goal_park_speed_mm_s: float = 25.0
 
     def __post_init__(self) -> None:
         if not self.unstick_amplitudes_deg or not all(

@@ -1214,6 +1214,7 @@ def main() -> None:
 
         unstick_before = pid.unstick_state
         failures_before = pid.unstick_failures
+        unstick_limit_before = pid.unstick_limit_hit
         pulse_interrupted = False
         dropout_command = (last_roll_cmd, last_pitch_cmd)
         if det.found:
@@ -1276,7 +1277,7 @@ def main() -> None:
             if seg_dist > 25.0 or wall_blocked:
                 if offpath_since_t is None:
                     offpath_since_t = t4
-            else:
+            elif (not use_carrot_now) or carrot._initialized:
                 offpath_since_t = None
                 last_replan_pos = None
 
@@ -1350,34 +1351,44 @@ def main() -> None:
             elif was_goal_reached and not now_goal_reached and use_carrot_now:
                 _solver_toast("GOAL LOST — tracking path", "amber", 2.5)
             if active_wp is not None:
-                path_tan = carrot.tangent_at(carrot.progress_s) if use_carrot_now else None
-                rem_mm = carrot.remaining_length_mm if use_carrot_now else None
-                straight_ok = carrot.is_straight_ahead(20.0) if use_carrot_now else False
-                los_ok = carrot.has_path_los if use_carrot_now else (not wall_blocked)
-                out = pid.update(
-                    active_wp,
-                    (fx, fy),
-                    (vx, vy),
-                    dt_s,
-                    path_tangent=path_tan,
-                    remaining_path_mm=rem_mm,
-                    straight_corridor=straight_ok,
-                    has_path_los=los_ok,
-                    allow_unstick=pwm_active and control_active and not plan_in_progress and not now_goal_reached,
-                )
-                roll_cmd, pitch_cmd = out.roll_deg, out.pitch_deg
-                tilt_ref = (out.roll_ref_deg, out.pitch_ref_deg)
-                base_cmd = (out.base_roll_deg, out.base_pitch_deg)
-                pulse_interrupted = pulse_interrupted or out.unstick_cancelled
-                u_along_deg, u_cross_deg = out.u_along_deg, out.u_cross_deg
-                stall_boost = out.stall_boost
+                park_v = float(getattr(cfg.control, "goal_park_speed_mm_s", 25.0))
+                if now_goal_reached and (not is_open_plate) and park_v > 0.0 and math.hypot(vx, vy) < park_v:
+                    pid.abort_unstick()
+                    roll_cmd, pitch_cmd = pid.neutral_tilt()
+                    tilt_ref, base_cmd = (0.0, 0.0), None
+                    u_along_deg, u_cross_deg = 0.0, 0.0
+                else:
+                    path_tan = carrot.tangent_at(carrot.progress_s) if use_carrot_now else None
+                    rem_mm = carrot.remaining_length_mm if use_carrot_now else None
+                    straight_ok = carrot.is_straight_ahead(20.0) if use_carrot_now else False
+                    los_ok = carrot.has_path_los if use_carrot_now else (not wall_blocked)
+                    out = pid.update(
+                        active_wp,
+                        (fx, fy),
+                        (vx, vy),
+                        dt_s,
+                        path_tangent=path_tan,
+                        remaining_path_mm=rem_mm,
+                        straight_corridor=straight_ok,
+                        has_path_los=los_ok,
+                        allow_unstick=pwm_active and control_active and not plan_in_progress and not now_goal_reached,
+                    )
+                    roll_cmd, pitch_cmd = out.roll_deg, out.pitch_deg
+                    tilt_ref = (out.roll_ref_deg, out.pitch_ref_deg)
+                    base_cmd = (out.base_roll_deg, out.base_pitch_deg)
+                    pulse_interrupted = pulse_interrupted or out.unstick_cancelled
+                    u_along_deg, u_cross_deg = out.u_along_deg, out.u_cross_deg
+                    stall_boost = out.stall_boost
         elif (not det.found) and control_active:
             roll_cmd, pitch_cmd = dropout_command
             tilt_ref, base_cmd = last_tilt_ref, last_base_cmd
 
         if det.found and active_wp is None:
             pulse_interrupted = pid.abort_unstick() or pulse_interrupted
-        if failures_before < 6 <= pid.unstick_failures:
+        if (not unstick_limit_before) and pid.unstick_limit_hit:
+            _solver_toast("UNSTICK LIMIT_STOP | max attempts at same spot", "amber", 3.5)
+            print(f"[WARN] Unstick LIMIT_STOP at ({fx:.1f}, {fy:.1f}) mm after {pid.unstick_failures} failed attempts.")
+        elif failures_before < 6 <= pid.unstick_failures and not pid.unstick_limit_hit:
             _solver_toast("UNSTICK | 6 attempts failed, still trying", "amber")
         if pulse_interrupted:
             roll_cmd, pitch_cmd = pid.neutral_tilt()

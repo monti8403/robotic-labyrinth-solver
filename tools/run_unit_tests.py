@@ -1447,6 +1447,44 @@ def test_unstick_ball_simulation() -> None:
     print("[PASS] Ball simulation with 150 ms delay, peak over first 0.5 s after breakaway")
 
 
+def test_integration_safety_and_bigball_preset() -> None:
+    cfg = SystemConfig().control
+    cfg.controller_mode = "cascade_vel"
+    cfg.path_frame_control = True
+    cfg.unstick_pulses = True
+    cfg.unstick_max_failures = 2
+    cfg.overspeed_brake_mm_s = 90.0
+    cfg.kp, cfg.ki, cfg.kd = 0.015, 0.006, 0.012
+    cfg.integral_limit = 480.0
+    cfg.integral_deadband_mm = 5.0
+    pid = DecoupledDualPID(cfg)
+
+    # 1) Safety LIMIT_STOP after 2 failed pulses at same spot; clears once ball moves > unstick_release_mm
+    for _ in range(100):
+        pid.update((80.0, 50.0), (50.0, 50.0), (0.0, 0.0), 0.02, (1.0, 0.0), 100.0, False)
+    assert pid.unstick_limit_hit and pid.unstick_state == 0
+    pid.update((80.0, 50.0), (53.0, 50.0), (0.0, 0.0), 0.02, (1.0, 0.0), 100.0, False)
+    assert not pid.unstick_limit_hit
+
+    # 2) u_cross integral stays frozen while stationary near a corner (straight_corridor=False)
+    pid.reset()
+    for _ in range(50):
+        pid.update((50.0, 70.0), (50.0, 50.0), (0.0, 0.0), 0.02, (1.0, 0.0), 100.0, False)
+    assert pid._vel_int_cross == 0.0
+
+    # 3) Early overspeed braking above overspeed_brake_mm_s=90.0
+    pid.reset()
+    out_fast = pid.update((80.0, 50.0), (50.0, 50.0), (110.0, 0.0), 0.02, (1.0, 0.0), 100.0, True)
+    assert out_fast.u_along_deg < 0.0
+
+    # 4) Verify both phone presets load cleanly
+    for p in ("config/phone_config.json", "config/phone_bigball_config.json"):
+        loaded = SystemConfig.load(Path(p))
+        assert loaded.filter.mode == "kalman" and loaded.control.unstick_pulses
+        assert loaded.control.unstick_max_failures == 6
+    print("[PASS] Integration safety LIMIT_STOP, u_cross standstill freeze, overspeed brake & presets verified")
+
+
 if __name__ == "__main__":
     test_closed_form_ik()
     test_synthetic_vision_and_planner()
@@ -1478,4 +1516,5 @@ if __name__ == "__main__":
     test_tilt_feedback_auto_off()
     test_unstick_pulses()
     test_unstick_ball_simulation()
+    test_integration_safety_and_bigball_preset()
     print("\nALL UNIT TESTS PASSED.")

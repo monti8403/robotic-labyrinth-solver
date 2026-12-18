@@ -209,6 +209,7 @@ class DecoupledDualPID:
         self._prev_ev_x = 0.0
         self._prev_ev_y = 0.0
         self.unstick_state = 0
+        self.unstick_limit_hit = False
         self._unstick_cooldown_s = 0.0
         self._unstick_ended = False
         self._reset_path_frame()
@@ -471,6 +472,7 @@ class DecoupledDualPID:
         self.unstick_state = 0
         self.unstick_amp_deg = 0.0
         self.unstick_failures = 0
+        self.unstick_limit_hit = False
         self._unstick_anchor: Optional[Tuple[float, float]] = None
         self._unstick_tangent = (0.0, 0.0)
         self._unstick_elapsed_s = 0.0
@@ -486,6 +488,14 @@ class DecoupledDualPID:
         """Advance the pulse sequence and report whether to hold the along integral."""
         cfg = self.cfg
         eps = 1e-12
+        max_fail = max(0, int(getattr(cfg, "unstick_max_failures", 0)))
+        if self.unstick_limit_hit:
+            if self._unstick_anchor is not None and math.dist(pos, self._unstick_anchor) > cfg.unstick_release_mm:
+                self.unstick_limit_hit = False
+                self.unstick_failures = 0
+                self._unstick_anchor = pos
+                self._unstick_elapsed_s = 0.0
+            return False
         if self.unstick_state and self._unstick_anchor is not None:
             dx, dy = pos[0] - self._unstick_anchor[0], pos[1] - self._unstick_anchor[1]
             tx, ty = self._unstick_tangent
@@ -501,6 +511,12 @@ class DecoupledDualPID:
                 self._unstick_elapsed_s = 0.0
             elif self.unstick_state == 2 and self._unstick_elapsed_s + eps >= cfg.unstick_observe_s:
                 self.unstick_failures += 1
+                if max_fail > 0 and self.unstick_failures >= max_fail:
+                    anchor = self._unstick_anchor
+                    self.abort_unstick()
+                    self.unstick_limit_hit = True
+                    self._unstick_anchor = anchor
+                    return False
                 self.unstick_state = 1
                 level = min(self.unstick_failures, len(cfg.unstick_amplitudes_deg) - 1)
                 self.unstick_amp_deg = cfg.unstick_amplitudes_deg[level]
@@ -610,9 +626,10 @@ class DecoupledDualPID:
         elif self._coast_s > 0.0:
             u_along = 0.0
         else:
-            # No reverse drive up to 140 mm/s (preserves backlash & rebound coast);
-            # apply gentle capped braking only on runaway breakaway shots (>140 mm/s).
-            lo_lim = -min(1.5, 0.015 * (v_along - 140.0)) if v_along > 140.0 else 0.0
+            # No reverse drive up to overspeed_brake_mm_s (preserves backlash & rebound coast);
+            # apply gentle capped braking only on runaway breakaway shots.
+            brake_v = max(20.0, float(getattr(self.cfg, "overspeed_brake_mm_s", 140.0)))
+            lo_lim = -min(1.5, 0.015 * (v_along - brake_v)) if v_along > brake_v else 0.0
             if not hold_along_integral and (
                 lo_lim <= u_unsat <= lim or (u_unsat > lim and ev_along < 0.0) or (u_unsat < lo_lim and ev_along > 0.0)
             ):
@@ -634,7 +651,10 @@ class DecoupledDualPID:
             if (self._prev_ev_cross * ev_cross) < 0.0 and abs(ev_cross) > 5.0:
                 self._vel_int_cross *= 0.25
             self._prev_ev_cross = ev_cross
-            ev_c_int = ev_cross if abs(e_cross) >= db else 0.0
+            freeze_cross = (
+                bool(self.cfg.unstick_pulses) or int(getattr(self.cfg, "unstick_max_failures", 0)) > 0
+            ) and (math.hypot(vx, vy) < 5.0 or bool(self.unstick_state))
+            ev_c_int = ev_cross if (abs(e_cross) >= db and not freeze_cross) else 0.0
             prop_c = max(-int_lim, min(int_lim, self._vel_int_cross + ev_c_int * dt_s))
             uc_unsat = k_vel * ev_cross + k_ivel * prop_c
             if -lim <= uc_unsat <= lim or (uc_unsat > lim and ev_cross < 0.0) or (uc_unsat < -lim and ev_cross > 0.0):
