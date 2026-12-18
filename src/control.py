@@ -198,6 +198,7 @@ class DecoupledDualPID:
 
     def __init__(self, cfg: ControlConfig) -> None:
         self.cfg = cfg
+        self.relative_level: Optional[Tuple[float, float]] = None
         self.pid_x = SingleAxisPID(
             cfg.kp, cfg.ki, cfg.kd, cfg.tilt_max_deg, cfg.integral_limit, cfg.integral_deadband_mm
         )
@@ -272,7 +273,12 @@ class DecoupledDualPID:
 
     def neutral_tilt(self) -> Tuple[float, float]:
         """Return software-leveled neutral (roll_trim_deg, pitch_trim_deg)."""
-        return (self.cfg.roll_trim_deg, self.cfg.pitch_trim_deg)
+        trim = self.cfg.roll_trim_deg, self.cfg.pitch_trim_deg
+        if self.cfg.relative_mode:
+            limit = min(6.0, abs(self.cfg.tilt_max_deg))
+            roll, pitch = self.relative_level if self.relative_level is not None else trim
+            return max(-limit, min(limit, roll)), max(-limit, min(limit, pitch))
+        return trim
 
     def _reset_tilt_feedback(self) -> None:
         self.tilt_correction = (0.0, 0.0)
@@ -983,10 +989,11 @@ class CarrotTracker:
             if d < best_any_dist:
                 best_any_dist = d
                 best_any_s = s_here
-            if (not check_los) or self._has_free_los_mm(x_mm, y_mm, px, py, occupancy_grid, board_width_mm):
-                if d < best_vis_dist:
-                    best_vis_dist = d
-                    best_vis_s = s_here
+            if d < best_vis_dist and (
+                not check_los or self._has_free_los_mm(x_mm, y_mm, px, py, occupancy_grid, board_width_mm)
+            ):
+                best_vis_dist = d
+                best_vis_s = s_here
 
         self._initialized = True
         if check_los and not math.isfinite(best_vis_dist):

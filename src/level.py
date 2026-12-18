@@ -1,0 +1,125 @@
+"""Level estimation from the delayed plate command and the ball's raw motion."""
+
+from collections import deque
+import math
+
+import numpy as np
+
+from .config import ControlConfig
+from .control import axes_to_tilt
+
+GRAVITY_GAIN = 122.3
+ROLLING_FRICTION = 0.18
+FIT_WINDOW_S = 0.22
+FIT_STEP_S = 0.05
+IMPACT_GUARD_S = 0.10
+
+
+def play_step(previous, command, width):
+    return tuple(max(u - b / 2, min(u + b / 2, y)) for y, u, b in zip(previous, command, width))
+
+
+class LevelEstimator:
+    def __init__(self, cfg: ControlConfig, prior: tuple[float, float]) -> None:
+        self.cfg = cfg
+        x = axes_to_tilt(1, 0, cfg.invert_x, cfg.invert_y, cfg.swap_xy)
+        y = axes_to_tilt(0, 1, cfg.invert_x, cfg.invert_y, cfg.swap_xy)
+        self.axes = tuple(0 if sign else 1 for sign in x)
+        self.signs = tuple(sx or sy for sx, sy in zip(x, y))
+        self.level = list(prior)
+        self.variance = [1.5**2] * 2
+        self.valid_s = [0.0, 0.0]
+        self.acquired: tuple[float, float] | None = None
+        self._positions = deque()
+        self._commands = deque()
+        self._pending = deque()
+        self._last_fit = -math.inf
+        self._last_impact = -math.inf
+
+    @property
+    def sd(self) -> tuple[float, float]:
+        return math.sqrt(self.variance[0]), math.sqrt(self.variance[1])
+
+    def sent(self, t: float, command: tuple[float, float]) -> None:
+        plate = play_step(self._commands[-1][1], command, self.cfg.relative_play_deg) if self._commands else command
+        self._commands.append((t, plate))
+
+    def interrupt(self) -> None:
+        self._positions.clear()
+        self._pending.clear()
+        self._last_fit = -math.inf
+
+    def observe(self, t, pos, found, grid=None, cell_mm=1.0) -> None:
+        # A long inter-frame interval also signals a gap in the captured positions.
+        if not found or (self._positions and not 0 < t - self._positions[-1][0] <= 0.075):
+            self.interrupt()
+        # Retain the last dispatch at or before the fit centre minus the delay.
+        while len(self._commands) > 1 and self._commands[1][0] <= t - self.cfg.relative_delay_s - FIT_WINDOW_S:
+            self._commands.popleft()
+        if not found:
+            return
+        clear = [True, True]
+        if grid is not None:
+            c, r = (int(math.floor(p / cell_mm)) for p in pos)
+            h, w = grid.shape
+            clear = [
+                0 <= r < h and 0 < c < w - 1 and not (grid[r, c - 1] or grid[r, c] or grid[r, c + 1]),
+                0 <= c < w and 0 < r < h - 1 and not (grid[r - 1, c] or grid[r, c] or grid[r + 1, c]),
+            ]
+        self._positions.append((t, pos, clear))
+        while len(self._positions) > 1 and self._positions[1][0] <= t - FIT_WINDOW_S + 1e-9:
+            self._positions.popleft()
+        span = t - self._positions[0][0]
+        if span < FIT_WINDOW_S - 1e-9 or len(self._positions) < 5 or t - self._last_fit < FIT_STEP_S - 1e-9:
+            return
+        dt = min(0.075, t - self._last_fit) if math.isfinite(self._last_fit) else FIT_STEP_S
+        self._last_fit = t
+        centre = t - span / 2
+        times = np.fromiter((p[0] - centre for p in self._positions), float)
+        basis = np.column_stack((np.ones_like(times), times, times**2 / 2))
+        _, velocity, accel = np.linalg.lstsq(basis, [p[1] for p in self._positions], rcond=None)[0]
+        if math.hypot(*accel) > GRAVITY_GAIN * (6 + 1.5):
+            self._last_impact = centre
+            self._pending.clear()
+            return
+        plate = next((p for when, p in reversed(self._commands) if when <= centre - self.cfg.relative_delay_s), None)
+        if plate is not None and centre - self._last_impact > IMPACT_GUARD_S:
+            samples = [
+                plate[i] - sign * (accel[axis] + GRAVITY_GAIN * ROLLING_FRICTION
+                                   * math.copysign(1, velocity[axis])) / GRAVITY_GAIN
+                if abs(velocity[axis]) >= 15 and all(p[2][axis] for p in self._positions) else None
+                for i, (axis, sign) in enumerate(zip(self.axes, self.signs))
+            ]
+            self._pending.append((centre, dt, samples))
+        while self._pending and centre - self._pending[0][0] >= IMPACT_GUARD_S - 1e-9:
+            _, elapsed, samples = self._pending.popleft()
+            for i, sample in enumerate(samples):
+                if sample is not None:
+                    self._accept(i, sample, elapsed)
+
+    def _accept(self, axis: int, sample: float, dt: float) -> None:
+        self.valid_s[axis] += dt
+        # Overlapping fits contribute only their fraction of one independent window.
+        noise = 0.65**2 * FIT_WINDOW_S / dt
+        variance = self.variance[axis]
+        if self.acquired is not None:
+            variance += 0.05**2 * dt
+        gain = variance / (variance + noise)
+        innovation = sample - self.level[axis]
+        residual = max(-2.0, min(2.0, innovation))
+        delta = gain * residual
+        if self.acquired is not None:
+            rate = self.cfg.relative_track_deg_s * dt
+            delta = max(-rate, min(rate, delta))
+        value = self.level[axis] + delta
+        if self.acquired is not None:
+            anchor = self.acquired[axis]
+            value = max(anchor - 1.5, min(anchor + 1.5, value))
+        self.level[axis] = value
+        # A heavily clipped innovation carries correspondingly less information.
+        weight = min(1.0, 2.0 / max(1e-12, abs(innovation)))
+        self.variance[axis] = (1 - gain * weight) * variance
+
+    def track(self) -> None:
+        self.acquired = tuple(self.level)
+        self.interrupt()

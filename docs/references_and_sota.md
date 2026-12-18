@@ -32,6 +32,17 @@ $K=[1-r^2,\ 2(1-r)^2/\Delta t]^\top$. With variable frame timing the code evalua
 the fixed-period solution at the current interval. The tests compare the closed form
 with covariance iteration at two fixed frame periods.
 
+Relative mode fits raw positions locally to $p(t) = p_c + v_c(t-t_c) + a_c(t-t_c)^2/2$
+by least squares. For each tilt axis, it subtracts the inferred rolling tilt
+$s(a_c/K + f\,\mathrm{sign}(v_c))$ from the delayed play-model plate angle.
+The signs come from the configured coordinate transform. The plant gain follows
+stage 9, with bench-derived delay, play widths and friction recorded in the
+project context and test log. A scalar recursive update clips large innovations
+and discounts overlapping windows. Its SD describes uncertainty under the
+estimator model. Direction fields run the Dijkstra search below from the
+destination on the same inflated grid, using symmetric edge costs that decrease
+with clearance over the first 4 mm outside inflation.
+
 ## 2. Algorithmic Complexity Corrections (Replacing D2 Table 7)
 
 For Delivery 3, the complexity table must state exact textbook asymptotic bounds on a 2D 8-connected grid graph with $V = N^2$ vertices and $E \le 8V$ edges:

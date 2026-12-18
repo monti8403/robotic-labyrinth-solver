@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from unittest.mock import patch
 from collections import deque
 from dataclasses import asdict
 from pathlib import Path
@@ -26,17 +27,20 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.actuator import closed_form_ik_deg
+from src.actuator import MockActuator, closed_form_ik_deg
 from src.config import CameraConfig, SystemConfig
 from src.control import BacklashCompensator, CarrotTracker, DecoupledDualPID, WaypointManager
 from src.logger import CSV_COLUMNS, RunLogger
-from src.planner import plan_centerline_astar, point_to_segment_dist_mm
+from src.level import GRAVITY_GAIN, LevelEstimator, ROLLING_FRICTION, play_step
+from src.planner import DirectionField, plan_centerline_astar, point_to_segment_dist_mm
+from src.relative import RelativeController
 from src.ui_calibration import count_marker_candidates
 from src.ui_tk import ThreadedCamera, compute_letterbox, configure_notebook_style, map_canvas_to_image_xy
 from src.vision import (
     BallDetection,
     BallJumpGate,
     FirstOrderLowPassFilter,
+    MazeMap,
     SteadyStateKalmanFilter,
     VisionPipeline,
     save_image_unicode,
@@ -1173,12 +1177,12 @@ def test_steady_state_kalman() -> None:
     print("[PASS] Steady-state Kalman vs. Riccati at 60 Hz and 48 ms, unbiased ramps and gap handling")
 
 
-def test_default_control_replay() -> None:
-    old_source = subprocess.check_output(["git", "show", "acb0c7c:src/control.py"], cwd=ROOT)
+def test_default_control_replay(commit: str = "acb0c7c") -> None:
+    old_source = subprocess.check_output(["git", "show", f"{commit}:src/control.py"], cwd=ROOT)
     with tempfile.TemporaryDirectory() as tmp:
         old_path = Path(tmp) / "control.py"
         old_path.write_bytes(old_source)
-        spec = importlib.util.spec_from_file_location("src.control_acb0c7c", old_path)
+        spec = importlib.util.spec_from_file_location(f"src.control_{commit}", old_path)
         assert spec is not None and spec.loader is not None
         baseline = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = baseline
@@ -1192,6 +1196,9 @@ def test_default_control_replay() -> None:
     cfg = SystemConfig.load(preset)
     new = DecoupledDualPID(cfg.control)
     assert cfg.filter.mode == "ema" and not new.tilt_feedback and not cfg.control.unstick_pulses
+    assert not cfg.control.relative_mode
+    new.relative_level = (4.0, -4.0)
+    assert new.neutral_tilt() == old.neutral_tilt()
     prev_target = None
     tangent = None
     compared = boosted = 0
@@ -1238,7 +1245,7 @@ def test_default_control_replay() -> None:
             compared += 1
             prev_target = target
     assert compared > 2000 and boosted > 0
-    print(f"[PASS] All legacy outputs match acb0c7c bit for bit on {compared} CSV rows "
+    print(f"[PASS] All legacy outputs match {commit} bit for bit on {compared} CSV rows "
           f"({boosted} replay boost frames, unlogged path geometry estimated)")
 
 
@@ -1485,6 +1492,245 @@ def test_integration_safety_and_bigball_preset() -> None:
     print("[PASS] Integration safety LIMIT_STOP, u_cross standstill freeze, overspeed brake & presets verified")
 
 
+def test_relative_level_estimator() -> None:
+    cfg = SystemConfig().control
+    cfg.swap_xy, cfg.invert_x = True, True
+    level = np.array([1.55, -0.75])
+    est = LevelEstimator(cfg, (0.0, 0.0))
+    grid = np.zeros((200, 200), dtype=np.uint8)
+    dt = 0.02
+    pos = np.array([100.0, 100.0])
+    vel = np.array([85.0, 85.0])
+    plate = tuple(level + [0.4, 0.4])
+    delayed = deque([plate] * 9)
+    for i in range(600):
+        t = i * dt
+        applied = delayed.popleft()
+        est.observe(t, tuple(pos), True, grid, 10.0)
+        if i % 2 == 0:
+            command = tuple(level + [-1.4 * math.cos(8 * t), 1.8 * math.sin(8 * t)])
+            est.sent(t, command)
+            plate = play_step(plate, command, cfg.relative_play_deg) if i else command
+        delayed.append(plate)
+        ax = -GRAVITY_GAIN * (applied[0] - level[0])
+        ay = GRAVITY_GAIN * (applied[1] - level[1])
+        acceleration = np.array([ax, ay]) - GRAVITY_GAIN * ROLLING_FRICTION * np.sign(vel)
+        pos += dt * vel + 0.5 * dt**2 * acceleration
+        vel += dt * acceleration
+    assert np.allclose(est.level, level, atol=0.16), est.level
+    assert min(est.valid_s) >= 2.5 and max(est.sd) < 0.2
+    assert max(est.valid_s) <= 12
+
+    for condition in ("still", "wall", "gap"):
+        est.interrupt()
+        before = tuple(est.level), tuple(est.valid_s)
+        speed = 0 if condition == "still" else 60
+        for i in range(75):
+            t = 20 + i * dt
+            est.observe(t, (100.0 + speed * i * dt, 100.0), condition != "gap" or i % 4 != 0,
+                        np.ones_like(grid) if condition == "wall" else grid, 10.0)
+            est.sent(t, (5.0, 5.0))
+        assert before == (tuple(est.level), tuple(est.valid_s)), condition
+
+    est.track()
+    before = tuple(est.level)
+    for _ in range(2000):
+        previous = est.level[0]
+        est._accept(0, 50.0, 0.05)
+        assert 0 <= est.level[0] - previous <= 0.005 + 1e-12
+    assert before[0] < est.level[0] <= before[0] + 1.5
+    print("[PASS] Ball-derived level with swapped/inverted axes, paced play and delay, invalid-motion rejection and TRACK limits")
+
+
+def test_relative_field_and_goal() -> None:
+    grid = np.zeros((50, 50), np.uint8)
+    grid[[0, -1], :] = grid[:, [0, -1]] = 1
+    grid[1:35, 24:26] = 1
+    edt = cv2.distanceTransform(1 - grid, cv2.DIST_L2, cv2.DIST_MASK_PRECISE) * 2
+    maze = MazeMap(grid, grid, grid, edt, 0.0)
+    start, goal = (25.0, 30.0), (75.0, 30.0)
+    field = DirectionField(grid, edt, goal, 100.0)
+    for pos in ((25.0, 30.0), (48.2, 45.0), (47.5, 65.0)):
+        target, remaining, turn = field.aim(*pos)
+        assert target[1] >= 68 and remaining > math.dist(pos, goal), (pos, target, remaining)
+        assert turn is not None and field.visible(pos, target)
+    assert field.aim(75, 88)[0] == goal
+
+    cfg = SystemConfig().control
+    cfg.relative_mode = True
+    pid = DecoupledDualPID(cfg)
+    rel = RelativeController(pid)
+    assert rel.begin(0, start, maze, 100, start, goal)
+    assert rel.step(0.1, start, start, (0, 0), 0.02) != pid.neutral_tilt()
+    roll, _ = rel.step(0.2, (25, 45), (25, 45), (0, 40), 0.02)
+    assert roll > 0.0  # default wiring: positive roll corrects positive Y drift
+    rel.estimator.level[:] = [1.25, 0.75]
+    rel.estimator.valid_s[:] = [3.0, 3.0]
+    rel.estimator.variance[:] = [0.01, 0.01]
+    rel.step(3, start, start, (0, 0), 0.02)
+    assert rel.phase == "To goal"
+    rel.step(3.1, (75, 50), (75, 50), (0, -35), 0.02)
+    assert rel.v_ref == 60
+    cfg.relative_speed_mm_s = 100
+    rel.step(3.2, (75, 48), (75, 48), (0, -35), 0.02)
+    assert rel.v_ref == 100
+    entry = (75, 43.9)
+    assert rel.step(3.3, entry, entry, (0, -100), 0.02) == (1.25, 0.75)
+    assert rel.phase == "Goal reached"
+    assert rel.step(3.4, start, start, (0, 50), 0.02) == (1.25, 0.75)
+    assert rel.begin(4, start, maze, 100, start, goal)
+    assert rel.step(4.01, start, start, (0, 0), 0.02, found=False) == (1.25, 0.75)
+    assert rel.step(4.6, start, start, (0, 0), 0.02, safe=False) == (1.25, 0.75)
+    assert rel.phase == "Failsafe" and not rel.active
+    assert rel.begin(5, start, maze, 100, start, goal)
+    assert rel.step(45, start, start, (0, 0), 0.02) == (0.0, 0.0)
+    assert rel.phase == "Level failed" and not rel.active
+    print("[PASS] Direction field around a corner and inside inflation, live speed, goal latch, dropout and timeout")
+
+
+def test_relative_gui_smoke() -> None:
+    import tkinter as tk
+    from tkinter import ttk
+    from src import main as studio
+    from src.ui_tk import CapturedFrame
+
+    actuator = MockActuator()
+    state = {"frame": True, "ball_x": 250, "reconnects": 0}
+    cfg = SystemConfig.load(ROOT / "config/phone_config.json")
+    cfg.board.cached_homography = np.eye(3).tolist()
+    cfg.board.dynamic_homography = False
+    cfg.maze.wall_mode = "otsu"
+    cfg.control.failsafe_timeout_ms = 80
+    cfg.planner.goal_xy_mm = [155, 110]
+
+    class SyntheticCamera:
+        def __init__(self, _source):
+            state["reconnects"] += 1
+            self.seq = -1
+            self.last_t = -math.inf
+
+        def get_latest(self, _last_seq):
+            now = time.perf_counter()
+            if not state["frame"] or now - self.last_t < 1 / 60:
+                return None
+            self.seq += 1
+            self.last_t = now
+            frame = np.full((500, 500, 3), 255, np.uint8)
+            cv2.rectangle(frame, (0, 0), (499, 499), (0, 0, 0), 3)
+            if state["ball_x"] is not None:
+                cv2.circle(frame, (state["ball_x"], 250), 22, (255, 0, 0), -1)
+            return CapturedFrame(self.seq, frame, now, now)
+
+        def stop_and_release(self):
+            pass
+
+    errors = []
+    completed = []
+
+    def widgets(parent):
+        for child in parent.winfo_children():
+            yield child
+            yield from widgets(child)
+
+    def setup(root):
+        root.deiconify()
+        root.report_callback_exception = lambda _cls, exc, _trace: (errors.append(exc), root.quit())
+        elements = list(widgets(root))
+        notebook = next(w for w in elements if isinstance(w, ttk.Notebook))
+        board = next(w for w in elements if isinstance(w, studio.VideoPane) and w._on_click is not None
+                     and w.canvas.bind("<Button-3>"))
+
+        def click(label):
+            next(w for w in elements if isinstance(w, (tk.Button, tk.Checkbutton))
+                 and w.cget("text") == label).invoke()
+
+        def actions():
+            click("Relative mode")
+            yield
+            board.canvas.event_generate("<Button-3>", x=board._canvas_w // 2, y=board._canvas_h // 2)
+            click("ARM / PAUSE (r)")
+            click("Auto-level")
+            yield
+            assert actuator.enabled and actuator.last_cmd != (cfg.control.roll_trim_deg, cfg.control.pitch_trim_deg)
+            click("ARM / PAUSE (r)")
+            yield
+            assert actuator.enabled and actuator.last_cmd == (cfg.control.roll_trim_deg, cfg.control.pitch_trim_deg)
+            click("Auto-level")
+            yield
+            click("STOP PWM (d / SPACE)")
+            yield
+            assert not actuator.enabled
+            click("ARM / PAUSE (r)")
+            click("Auto-level")
+            yield
+            notebook.select(0)
+            yield
+            assert not actuator.enabled
+            notebook.select(1)
+            yield
+            click("ARM / PAUSE (r)")
+            click("Auto-level")
+            yield
+            assert actuator.last_cmd != (cfg.control.roll_trim_deg, cfg.control.pitch_trim_deg)
+            click("Apply / Reconnect Cam")
+            yield
+            assert not actuator.enabled and state["reconnects"] == 2
+            click("ARM / PAUSE (r)")
+            click("Auto-level")
+            yield
+            state["ball_x"] = None
+            yield
+            assert actuator.enabled and actuator.last_cmd == (cfg.control.roll_trim_deg, cfg.control.pitch_trim_deg)
+            state["ball_x"] = 250
+            yield
+            assert actuator.last_cmd == (cfg.control.roll_trim_deg, cfg.control.pitch_trim_deg)
+            click("Auto-level")
+            yield
+            assert actuator.last_cmd != (cfg.control.roll_trim_deg, cfg.control.pitch_trim_deg)
+            state["ball_x"] = 6
+            yield
+            assert actuator.last_cmd == (cfg.control.roll_trim_deg, cfg.control.pitch_trim_deg)
+            state["ball_x"] = 250
+            yield
+            click("Auto-level")
+            yield
+            assert actuator.last_cmd != (cfg.control.roll_trim_deg, cfg.control.pitch_trim_deg)
+            state["frame"] = False
+            yield
+            assert actuator.last_cmd == (cfg.control.roll_trim_deg, cfg.control.pitch_trim_deg)
+            completed.append(True)
+
+        steps = actions()
+
+        def advance():
+            try:
+                next(steps)
+            except StopIteration:
+                root.quit()
+            else:
+                root.after(180, advance)
+
+        root.after(300, advance)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        preset = Path(tmp) / "config" / "test.json"
+        cfg.save(preset)
+        with patch.object(sys, "argv", ["studio", "--config", str(preset), "--dry-run"]), \
+                patch.object(studio, "ThreadedCamera", SyntheticCamera), \
+                patch.object(studio, "open_video_source", return_value=None), \
+                patch.object(studio, "create_actuator", return_value=actuator), \
+                patch.object(studio, "present_window", side_effect=setup):
+            studio.main()
+        log = next((Path(tmp) / "logs").glob("closedloop_mock_*.csv"))
+        with log.open(newline="", encoding="utf-8") as stream:
+            relative_rows = [row for row in csv.DictReader(stream) if row["relative_phase"]]
+        assert any(row["relative_phase"] == "Level X" and row["cmd_sent"] == "1" for row in relative_rows)
+        assert any(row["relative_phase"] == "Failsafe" and row["failsafe"] == "1" for row in relative_rows)
+    assert not errors, errors
+    assert completed
+    print("[PASS] Tk Studio smoke with synthetic frames and MockActuator: pause, PWM stop, tab, reconnect and failsafe")
+
+
 if __name__ == "__main__":
     test_closed_form_ik()
     test_synthetic_vision_and_planner()
@@ -1517,4 +1763,8 @@ if __name__ == "__main__":
     test_unstick_pulses()
     test_unstick_ball_simulation()
     test_integration_safety_and_bigball_preset()
+    test_default_control_replay("426bb46")
+    test_relative_level_estimator()
+    test_relative_field_and_goal()
+    test_relative_gui_smoke()
     print("\nALL UNIT TESTS PASSED.")

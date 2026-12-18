@@ -383,3 +383,13 @@ Branch `feat/iphone-studio-integration` (`config/phone_config.json`, `stabilizat
    - **60 Hz UART collisions with ESP32 `e0r2` 50 Hz `ledc_update_duty()`:** `ACK` RTT rose `4×` from **`4.8 ms` mean / `5.9 ms` p95** (`20.4 Hz` webcam, `182041`) to **`18.1–22.4 ms` mean / `35.3–42.9 ms` p95** (`59 Hz` iPhone, `30.7 Hz` irregular `cmd_sent`).
    - **~10% mechanical tilt gain drop:** `roll 1.23 → 1.09`, `pitch 1.16 → 1.10`.
    - **Recommended next bench check:** Test restoring `84c3ca7` (`Path-Frame v2` with `0.7·Vmax` active corner braking, no `unstick_pulses`, zero-ball `HOLD` trim) paired with real `backlash_roll = 2.26°` and ~20–25 Hz UART send pacing.
+
+
+## Relative mode bench procedure
+
+Bench validation is pending. Verification used simulation, archived captures and synthetic frames with the mock actuator.
+
+1. Use one closed-frame maze, one ball and one marked start, goal and open-area placement for every run. Prepare Studio with PWM off. Confirm the ball, walls and geofence in the rectified view. Keep the hardware power cut accessible. Keep hands clear before arming.
+2. Run the current controller five times on the marked route at the phone preset. Run Relative mode five times on the same route at 60 mm/s. Set the goal with left-click and the start with right-click. Place the ball in the marked open area while disarmed. Arm and press **Auto-level**. The routine rocks the ball, travels to the marked start, then drives to the goal. Record placement-to-goal and start-to-goal times separately.
+3. Disarm and shim the base by about 1 degree. Record the measured direction and angle. Repeat five Relative runs from the same placement. Keep the preset, route and speed the same.
+4. Save the run CSVs and record auto-level duration, level and SD, first entry within 14 mm of the goal, peak speed and fraction of time below 5 mm/s. Count timeouts and safety stops as failures. Use **STOP PWM** for a lost ball, a loose wall, or motion outside the intended envelope.

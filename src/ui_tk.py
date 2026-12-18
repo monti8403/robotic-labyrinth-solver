@@ -225,6 +225,7 @@ class VideoPane(tk.Frame):
         title: str,
         subtitle: str = "",
         on_click: Optional[Callable[[int, int], None]] = None,
+        on_right_click: Optional[Callable[[int, int], None]] = None,
     ) -> None:
         super().__init__(parent, bg=THEME["panel"], highlightbackground=THEME["border"], highlightthickness=1)
         self._on_click = on_click
@@ -265,6 +266,8 @@ class VideoPane(tk.Frame):
         self.canvas.bind("<Configure>", self._on_resize)
         if on_click is not None:
             self.canvas.bind("<Button-1>", self._handle_click)
+        if on_right_click is not None:
+            self.canvas.bind("<Button-3>", lambda event: self._handle_click(event, on_right_click))
 
     def set_subtitle(self, text: str) -> None:
         if text == self._last_subtitle:
@@ -285,8 +288,9 @@ class VideoPane(tk.Frame):
         if self._last_bgr is not None:
             self.update_frame(self._last_bgr)
 
-    def _handle_click(self, event: tk.Event) -> None:  # type: ignore[type-arg]
-        if self._on_click is None or self._img_w <= 0 or self._img_h <= 0:
+    def _handle_click(self, event: tk.Event, callback=None) -> None:  # type: ignore[type-arg]
+        callback = callback or self._on_click
+        if callback is None or self._img_w <= 0 or self._img_h <= 0:
             return
         pt = map_canvas_to_image_xy(
             int(event.x),
@@ -297,7 +301,7 @@ class VideoPane(tk.Frame):
             self._img_h,
         )
         if pt is not None:
-            self._on_click(pt[0], pt[1])
+            callback(pt[0], pt[1])
 
     def update_frame(self, bgr: np.ndarray) -> None:
         if bgr is None or bgr.size == 0:

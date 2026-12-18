@@ -26,6 +26,7 @@ from .config import DEFAULT_CONFIG_PATH, SystemConfig
 from .control import CarrotTracker, DecoupledDualPID, WaypointManager
 from .logger import RunLogger
 from .planner import PlanResult, plan_centerline_astar, point_to_segment_dist_mm
+from .relative import GOAL_RADIUS_MM, RelativeController
 from .tilt import TiltEstimator
 from .ui_calibration import CalibrationTab, count_marker_candidates
 from .ui_tk import (
@@ -168,6 +169,9 @@ def main() -> None:
     lpf = make_ball_filter(cfg.filter.mode)
     tilt_estimator = TiltEstimator(cfg.board)
     pid = DecoupledDualPID(cfg.control)
+    if args.open_plate:
+        cfg.control.relative_mode = False
+    relative = RelativeController(pid)
     wp_mgr = WaypointManager(acceptance_radius_mm=cfg.planner.acceptance_radius_mm)
     carrot = CarrotTracker(
         lookahead_mm=cfg.planner.lookahead_mm,
@@ -262,6 +266,8 @@ def main() -> None:
     kalman_var = tk.BooleanVar(value=cfg.filter.mode == "kalman")
     tilt_feedback_var = tk.BooleanVar(value=False)
     unstick_var = tk.BooleanVar(value=cfg.control.unstick_pulses)
+    relative_var = tk.BooleanVar(value=cfg.control.relative_mode)
+    relative_speed_var = tk.StringVar(value=str(cfg.control.relative_speed_mm_s))
     edt_var = tk.BooleanVar(value=False)
     gf_var = tk.BooleanVar(value=geofence_mm > 0.0)
 
@@ -274,6 +280,7 @@ def main() -> None:
 
     def _invalidate_maze_and_plan() -> None:
         nonlocal maze_map, cached_wall_tint, cached_edt_color, plan, plan_gen, plan_in_progress, pending_plan, ui_dirty, last_replan_pos
+        cancel_relative()
         cancel_unstick()
         maze_map = None
         cached_wall_tint = None
@@ -365,6 +372,8 @@ def main() -> None:
             if is_open_plate
             else f"MAZE ({'CARROT' if use_carrot_now else 'WP'} | {cfg.control.controller_mode})"
         )
+        if cfg.control.relative_mode:
+            mode_tag = f"RELATIVE | {relative.phase}"
         if latest_rect is not None:
             hud = latest_rect.copy()
             if (not is_open_plate) and edt_var.get() and cached_edt_color is not None:
@@ -382,7 +391,14 @@ def main() -> None:
                     (0, 200, 255),
                     1,
                 )
-            if plan is not None and plan.success:
+            if cfg.control.relative_mode:
+                cv2.circle(hud, tuple(round(v * ppm) for v in goal_mm), round(GOAL_RADIUS_MM * ppm), (0, 255, 255), 1)
+                if cfg.control.relative_start_xy_mm is not None:
+                    cv2.drawMarker(hud, tuple(round(v * ppm) for v in cfg.control.relative_start_xy_mm), (255, 180, 0))
+                if relative.aim_xy is not None:
+                    cv2.line(hud, (round(last_fx * ppm), round(last_fy * ppm)),
+                             tuple(round(v * ppm) for v in relative.aim_xy), (255, 200, 0), 2)
+            elif plan is not None and plan.success:
                 if use_carrot_now and carrot.path_mm:
                     dense_px = [(int(round(px * ppm)), int(round(py * ppm))) for px, py in carrot.path_mm]
                     for p1, p2 in zip(dense_px[:-1], dense_px[1:]):
@@ -460,6 +476,8 @@ def main() -> None:
         pulse = ("Idle", "Pulse", "Observe")[pid.unstick_state]
         telemetry.set("Unstick", f"{pulse} {pid.unstick_amp_deg:.1f}°" if pid.unstick_state else pulse)
         telemetry.set("Solver Mode", mode_tag)
+        est = relative.estimator if cfg.control.relative_mode and pid.relative_level is not None else None
+        telemetry.set("Level / SD (R / P)", f"{tilt_text(pid.neutral_tilt())} / {tilt_text(est.sd)}" if est else "--")
 
     def tilt_text(angles: Tuple[float, float]) -> str:
         return f"{angles[0]:+.2f}° / {angles[1]:+.2f}°"
@@ -467,6 +485,7 @@ def main() -> None:
     def on_board_click(ix: int, iy: int) -> None:
         nonlocal goal_mm, plan, plan_gen, plan_in_progress, pending_plan, ui_dirty, last_replan_pos
         cancel_unstick()
+        cancel_relative()
         is_open_plate = open_plate_var.get()
         gx_mm = ix * cfg.board.mm_per_px
         gy_mm = iy * cfg.board.mm_per_px
@@ -492,17 +511,24 @@ def main() -> None:
             wp_mgr.set_waypoints(plan.waypoints_mm)
             carrot.set_path(plan.path_mm)
             print(f"[INFO] Open-plate target set to ({goal_mm[0]:.1f}, {goal_mm[1]:.1f}) mm.")
-        elif (not is_open_plate) and maze_map is not None and last_ball_found and latest_rect is not None:
+        elif not cfg.control.relative_mode and (not is_open_plate) and maze_map is not None and last_ball_found and latest_rect is not None:
             _launch_astar_async(plan_gen, maze_map, (last_fx, last_fy), goal_mm, latest_rect.copy())
         ui_dirty = True
         if latest_rect is not None:
             render_hud_and_ui()
+
+    def on_board_right_click(ix: int, iy: int) -> None:
+        if cfg.control.relative_mode:
+            cancel_relative()
+            cfg.control.relative_start_xy_mm = [ix * cfg.board.mm_per_px, iy * cfg.board.mm_per_px]
+            _solver_toast("START SET", "green")
 
     video_pane = VideoPane(
         paned,
         "Rectified Closed-Loop View",
         "Click board to set Goal",
         on_click=on_board_click,
+        on_right_click=on_board_right_click,
     )
     side = ScrollableSidePanel(paned, width=390)
     paned.add(video_pane, stretch="always", minsize=460)
@@ -528,6 +554,7 @@ def main() -> None:
             "Tilt correction",
             "Unstick",
             "Solver Mode",
+            "Level / SD (R / P)",
         ],
     )
 
@@ -542,11 +569,19 @@ def main() -> None:
             last_base_cmd, last_tilt_ref = None, (0.0, 0.0)
             send_tilt_command((last_roll_cmd, last_pitch_cmd), time.perf_counter(), urgent=True)
 
+    def cancel_relative() -> None:
+        if relative.active:
+            relative.cancel()
+            send_tilt_command(pid.neutral_tilt(), time.perf_counter(), urgent=True)
+            mark_dirty()
+
     def stop_pwm() -> None:
         nonlocal pwm_active, control_active, prev_ball_found
         pwm_active = False
         control_active = False
         prev_ball_found = False
+        if cfg.control.relative_mode and relative.active:
+            relative.cancel()
         actuator.stop()
         pid.reset()
         if isinstance(lpf, SteadyStateKalmanFilter):
@@ -556,11 +591,12 @@ def main() -> None:
         print("[STOP PWM] Servos stopped / disarmed.")
 
     def arm_or_pause() -> None:
-        nonlocal pwm_active, control_active, prev_ball_found
+        nonlocal pwm_active, control_active, prev_ball_found, last_sent_command
         if not pwm_active:
             if actuator.enable():
                 pwm_active = True
                 control_active = True
+                last_sent_command = None
                 prev_ball_found = False
                 pid.reset()
                 if isinstance(lpf, SteadyStateKalmanFilter):
@@ -574,6 +610,7 @@ def main() -> None:
         elif control_active:
             control_active = False
             prev_ball_found = False
+            cancel_relative()
             cancel_unstick()
             pid.reset()
             if isinstance(lpf, SteadyStateKalmanFilter):
@@ -652,6 +689,7 @@ def main() -> None:
         nonlocal maze_map, plan, plan_gen, plan_in_progress, pending_plan
         if open_plate_var.get() or latest_rect is None:
             return
+        cancel_relative()
         cancel_unstick()
         maze_map = vision.segment_maze(latest_rect, mask_out_ball=True)
         _cache_maze_overlays(maze_map)
@@ -678,6 +716,9 @@ def main() -> None:
             geofence_mm = cfg.control.geofence_margin_mm if is_open else 5.0
             gf_var.set(geofence_mm > 0.0)
         if is_open:
+            if cfg.control.relative_mode:
+                relative_var.set(False)
+                toggle_relative()
             goal_mm = (cfg.board.width_mm * 0.5, cfg.board.height_mm * 0.5)
             reseg_btn.configure(state=tk.DISABLED)
         else:
@@ -767,6 +808,9 @@ def main() -> None:
         mark_dirty()
 
     def toggle_tilt_feedback() -> None:
+        if cfg.control.relative_mode:
+            tilt_feedback_var.set(False)
+            return
         if tilt_feedback_var.get():
             reason = "Waiting for camera frame" if latest_frame is None else tilt_estimator.status(
                 (latest_frame.shape[1], latest_frame.shape[0])
@@ -779,9 +823,50 @@ def main() -> None:
         mark_dirty()
 
     def toggle_unstick() -> None:
-        cancel_unstick()
+        if not cfg.control.relative_mode:
+            cancel_unstick()
         cfg.control.unstick_pulses = unstick_var.get()
         mark_dirty()
+
+    def toggle_relative() -> None:
+        nonlocal control_active
+        if relative_var.get() and open_plate_var.get():
+            relative_var.set(False)
+            _solver_toast("Relative mode requires Maze mode", "amber")
+            return
+        cancel_relative()
+        if pwm_active:
+            control_active = False
+        cfg.control.relative_mode = relative_var.get()
+        pid.tilt_feedback = False
+        tilt_feedback_var.set(False)
+        pid.reset()
+        _invalidate_maze_and_plan()
+
+    def start_auto_level() -> None:
+        nonlocal control_active
+        if not cfg.control.relative_mode or not pwm_active or not last_ball_found or last_failsafe or maze_map is None:
+            _solver_toast("Enable Relative mode, arm PWM and place the ball in the open area", "amber")
+            return
+        start = cfg.control.relative_start_xy_mm
+        if start is None:
+            _solver_toast("Right-click the board to set the start", "amber")
+            return
+        cancel_relative()
+        if relative.begin(last_capture_started, (last_fx, last_fy), maze_map, cfg.board.width_mm,
+                          tuple(start), goal_mm, last_sent_command):
+            control_active = True
+            _solver_toast("AUTO-LEVEL STARTED", "green")
+        else:
+            _solver_toast(relative.message, "amber")
+
+    def apply_relative_speed(*_args) -> None:
+        try:
+            speed = float(relative_speed_var.get())
+        except ValueError:
+            return
+        if math.isfinite(speed) and speed > 0:
+            cfg.control.relative_speed_mm_s = speed
 
     make_checkbutton(ctrl_card.body, "Dynamic H(t) per-frame tracking", dyn_h_var, toggle_dyn_h).pack(fill=tk.X)
     make_checkbutton(ctrl_card.body, "Carrot Pure Pursuit (dense A*)", carrot_var, toggle_carrot).pack(fill=tk.X)
@@ -792,6 +877,13 @@ def main() -> None:
     make_checkbutton(ctrl_card.body, "Kalman filter", kalman_var, toggle_kalman).pack(fill=tk.X)
     make_checkbutton(ctrl_card.body, "Tilt feedback", tilt_feedback_var, toggle_tilt_feedback).pack(fill=tk.X)
     make_checkbutton(ctrl_card.body, "Unstick pulses", unstick_var, toggle_unstick).pack(fill=tk.X)
+    make_checkbutton(ctrl_card.body, "Relative mode", relative_var, toggle_relative).pack(fill=tk.X)
+    rel_row = tk.Frame(ctrl_card.body, bg=THEME["card"])
+    rel_row.pack(fill=tk.X)
+    make_button(rel_row, "Auto-level", start_auto_level).pack(side=tk.LEFT)
+    tk.Label(rel_row, text="Speed (mm/s)", bg=THEME["card"], fg=THEME["fg"]).pack(side=tk.LEFT)
+    tk.Entry(rel_row, textvariable=relative_speed_var, width=6).pack(side=tk.LEFT)
+    relative_speed_var.trace_add("write", apply_relative_speed)
 
     # Quick Bench Tuning Card (trim +/-0.1 deg + live acceptance radius, backlash & integral limit)
     tune_card = Card(side.body, "Quick Bench Tuning")
@@ -974,6 +1066,7 @@ def main() -> None:
     running = True
     t_start = time.perf_counter()
     t_prev = t_start
+    last_capture_started = t_start
     t_capture_prev: Optional[float] = None
 
     def on_close() -> None:
@@ -1031,9 +1124,10 @@ def main() -> None:
     pending_ack_rtt_ms = -1.0
     in_flight_seq: Optional[int] = None
     last_uart_send_t = 0.0
+    last_sent_command: Optional[Tuple[float, float]] = None
 
     def send_tilt_command(command: Tuple[float, float], now: float, *, urgent: bool = False) -> bool:
-        nonlocal seq_counter, in_flight_seq, last_uart_send_t
+        nonlocal seq_counter, in_flight_seq, last_uart_send_t, last_sent_command
         if not pwm_active:
             return False
         use_pacing = isinstance(actuator, EnricoESP32Actuator) and cfg.actuator.use_seq_ack
@@ -1044,6 +1138,8 @@ def main() -> None:
             seq_counter += 1
             seq = seq_counter
         actuator.send_tilt(*command, seq=seq)
+        if cfg.control.relative_mode:
+            last_sent_command = tuple(round(v, 2) for v in command) if isinstance(actuator, EnricoESP32Actuator) else command
         last_uart_send_t = time.perf_counter()
         if use_pacing:
             in_flight_seq = seq
@@ -1060,7 +1156,7 @@ def main() -> None:
         return command
 
     def tick() -> None:
-        nonlocal t_prev, t_capture_prev, maze_map, plan, plan_in_progress, pending_plan, plan_gen
+        nonlocal t_prev, t_capture_prev, last_capture_started, maze_map, plan, plan_in_progress, pending_plan, plan_gen
         nonlocal last_ball_seen_t, latest_frame, latest_rect
         nonlocal last_frame_seq, ui_dirty, last_ball_found, prev_ball_found, last_fx, last_fy, last_vx, last_vy
         nonlocal last_roll_cmd, last_pitch_cmd, last_cap_ms, last_proc_ms, last_ack_rtt_ms, last_fps
@@ -1112,6 +1208,10 @@ def main() -> None:
         captured = cam_holder[0].get_latest(last_frame_seq) if cam_holder[0] is not None else None
         if captured is None:
             now_idle = time.perf_counter()
+            if now_idle - t_prev > 0.1 and relative.active:
+                relative.cancel("Failsafe")
+                send_tilt_command(pid.neutral_tilt(), now_idle, urgent=True)
+                ui_dirty = True
             if now_idle - t_prev > 0.1 and pid.unstick_state:
                 cancel_unstick()
                 ui_dirty = True
@@ -1130,7 +1230,10 @@ def main() -> None:
                 root.after(1, tick)
             return
 
+        if relative.active and captured.seq != last_frame_seq + 1 and relative.estimator is not None:
+            relative.estimator.interrupt()
         last_frame_seq = captured.seq
+        last_capture_started = captured.t_start
         interval = captured.t_end - t_prev
         if captured.capture_time_s is not None and t_capture_prev is not None:
             interval = captured.capture_time_s - t_capture_prev
@@ -1178,6 +1281,7 @@ def main() -> None:
                 vision.compute_homography(corners)
                 print("[INFO] Homography calibrated automatically from 4 colored markers.")
             else:
+                cancel_relative()
                 cancel_unstick()
                 if pid.tilt_feedback or any(pid.tilt_correction):
                     apply_tilt_feedback(None, pid.neutral_tilt(), dt_s, integrate=False)
@@ -1226,7 +1330,7 @@ def main() -> None:
         prev_ball_found = det.found
         t4 = time.perf_counter()
 
-        if plan is None and det.found and not plan_in_progress:
+        if not cfg.control.relative_mode and plan is None and det.found and not plan_in_progress:
             if is_open_plate:
                 plan = PlanResult(
                     success=True,
@@ -1241,7 +1345,7 @@ def main() -> None:
             elif maze_map is not None:
                 _launch_astar_async(plan_gen, maze_map, (fx, fy), goal_mm, rect.copy())
 
-        use_carrot_now = (not is_open_plate) and carrot_var.get()
+        use_carrot_now = (not cfg.control.relative_mode) and (not is_open_plate) and carrot_var.get()
         tracker_goal_reached = carrot.goal_reached if use_carrot_now else wp_mgr.goal_reached
         tracker_has_target = (carrot.active_target is not None) if use_carrot_now else (wp_mgr.active_waypoint is not None)
 
@@ -1251,7 +1355,8 @@ def main() -> None:
         replan_event = 0
         wall_blocked = False
         if (
-            pwm_active
+            not cfg.control.relative_mode
+            and pwm_active
             and control_active
             and (not is_open_plate)
             and det.found
@@ -1318,9 +1423,12 @@ def main() -> None:
         lost_ms = (t4 - last_ball_seen_t) * 1000.0
         active_margin = geofence_mm if gf_var.get() else 0.0
         in_safe_zone = (not det.found) or is_in_geofence(fx, fy, cfg.board.width_mm, active_margin, cfg.board.height_mm)
+        relative_phase_before = relative.phase
 
         if lost_ms > cfg.control.failsafe_timeout_ms:
             failsafe = 1
+            if relative.active:
+                relative.cancel("Failsafe")
             pid.reset(reset_backlash=False)
             lpf.reset()
             jump_gate.reset()
@@ -1329,12 +1437,25 @@ def main() -> None:
         elif not in_safe_zone:
             failsafe = 1
             geofence_tripped = True
+            if relative.active:
+                relative.cancel("Failsafe")
             pid.reset(reset_backlash=False)
             if isinstance(lpf, SteadyStateKalmanFilter):
                 lpf.reset()
             jump_gate.reset()
             prev_ball_found = False
             roll_cmd, pitch_cmd = pid.neutral_tilt()
+        elif cfg.control.relative_mode:
+            if pwm_active and control_active:
+                roll_cmd, pitch_cmd = relative.step(
+                    captured.t_start, (det.x_mm, det.y_mm), (det.x_mm, det.y_mm), (vx, vy), dt_s, det.found,
+                )
+                if relative.phase != relative_phase_before or relative.message and relative.message != solver_toast_text:
+                    if relative.message:
+                        _solver_toast(relative.message, "amber", 5.0)
+                    elif relative.phase == "Goal reached":
+                        _solver_toast("GOAL REACHED", "green", 3.5)
+            active_wp = relative.aim_xy
         elif det.found and active_wp is not None:
             if use_carrot_now:
                 was_goal_reached = carrot.goal_reached
@@ -1383,14 +1504,14 @@ def main() -> None:
             roll_cmd, pitch_cmd = dropout_command
             tilt_ref, base_cmd = last_tilt_ref, last_base_cmd
 
-        if det.found and active_wp is None:
+        if not cfg.control.relative_mode and det.found and active_wp is None:
             pulse_interrupted = pid.abort_unstick() or pulse_interrupted
         if (not unstick_limit_before) and pid.unstick_limit_hit:
             _solver_toast("UNSTICK LIMIT_STOP | max attempts at same spot", "amber", 3.5)
             print(f"[WARN] Unstick LIMIT_STOP at ({fx:.1f}, {fy:.1f}) mm after {pid.unstick_failures} failed attempts.")
         elif failures_before < 6 <= pid.unstick_failures and not pid.unstick_limit_hit:
             _solver_toast("UNSTICK | 6 attempts failed, still trying", "amber")
-        if pulse_interrupted:
+        if pulse_interrupted and not cfg.control.relative_mode:
             roll_cmd, pitch_cmd = pid.neutral_tilt()
             tilt_ref, base_cmd = (0.0, 0.0), None
             u_along_deg, u_cross_deg = 0.0, 0.0
@@ -1398,7 +1519,7 @@ def main() -> None:
             pid.tilt_feedback = False
             tilt_feedback_var.set(False)
             _solver_toast("TILT FEEDBACK OFF | failsafe", "amber")
-        if not failsafe:
+        if not failsafe and not cfg.control.relative_mode:
             has_reference = pwm_active and control_active and base_cmd is not None
             corrected_cmd = apply_tilt_feedback(
                 tilt_ref if has_reference else None, (roll_cmd, pitch_cmd) if base_cmd is None else base_cmd, dt_s,
@@ -1412,8 +1533,12 @@ def main() -> None:
         safety_override = (not control_active) or bool(failsafe)
         cmd_sent = send_tilt_command(
             pid.neutral_tilt() if safety_override else (roll_cmd, pitch_cmd), t5,
-            urgent=safety_override or unstick_before != pid.unstick_state,
+            urgent=safety_override or unstick_before != pid.unstick_state or (
+                cfg.control.relative_mode and (relative_phase_before != relative.phase or not det.found)
+            ),
         )
+        if cmd_sent and relative.active and relative.estimator is not None:
+            relative.estimator.sent(captured.t_start, last_sent_command)
         t6 = time.perf_counter()
 
         if pwm_active:
@@ -1431,6 +1556,11 @@ def main() -> None:
         frame_to_cmd_ms = max(0.0, (t6 - captured.t_end) * 1000.0)
         total_pc_ms = max(0.0, (t6 - captured.t_start) * 1000.0)
         goal_reached_now = carrot.goal_reached if use_carrot_now else wp_mgr.goal_reached
+        if cfg.control.relative_mode:
+            goal_reached_now = relative.phase == "Goal reached"
+        rel_level = pid.relative_level if cfg.control.relative_mode else None
+        rel_sd = relative.estimator.sd if rel_level is not None and relative.estimator is not None else ("", "")
+        rel_aim = relative.aim_xy if cfg.control.relative_mode else None
         has_path_los_now = carrot.has_path_los if use_carrot_now else (not wall_blocked)
         logger.log(
             {
@@ -1502,6 +1632,14 @@ def main() -> None:
                 "unstick_state": pid.unstick_state,
                 "unstick_amp_deg": round(pid.unstick_amp_deg, 3),
                 "cmd_sent": int(cmd_sent),
+                "relative_phase": relative.phase if cfg.control.relative_mode else "",
+                "level_roll_deg": rel_level[0] if rel_level else "",
+                "level_pitch_deg": rel_level[1] if rel_level else "",
+                "level_sd_roll_deg": rel_sd[0],
+                "level_sd_pitch_deg": rel_sd[1],
+                "aim_x_mm": rel_aim[0] if rel_aim else "",
+                "aim_y_mm": rel_aim[1] if rel_aim else "",
+                "v_ref_mm_s": relative.v_ref if relative.v_ref is not None else "",
             }
         )
 

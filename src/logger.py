@@ -88,6 +88,14 @@ CSV_COLUMNS = [
     "unstick_state",
     "unstick_amp_deg",
     "cmd_sent",
+    "relative_phase",
+    "level_roll_deg",
+    "level_pitch_deg",
+    "level_sd_roll_deg",
+    "level_sd_pitch_deg",
+    "aim_x_mm",
+    "aim_y_mm",
+    "v_ref_mm_s",
 ]
 
 

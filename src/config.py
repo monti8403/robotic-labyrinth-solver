@@ -165,8 +165,23 @@ class ControlConfig:
     unstick_max_failures: int = 0  # 0 = unlimited; >0 stops pulses at same spot (safety)
     overspeed_brake_mm_s: float = 140.0
     goal_park_speed_mm_s: float = 25.0
+    relative_mode: bool = False
+    relative_speed_mm_s: float = 60.0
+    relative_start_xy_mm: Optional[List[float]] = None
+    relative_delay_s: float = 0.18
+    relative_play_deg: List[float] = field(default_factory=lambda: [2.26, 2.99])
+    relative_track_deg_s: float = 0.1
 
     def __post_init__(self) -> None:
+        if not math.isfinite(self.relative_speed_mm_s) or self.relative_speed_mm_s <= 0.0:
+            raise ValueError("Relative speed must be finite and positive")
+        for values in (self.relative_start_xy_mm, self.relative_play_deg):
+            if values is not None and (len(values) != 2 or not all(math.isfinite(v) and v >= 0 for v in values)):
+                raise ValueError("Relative start and play each require two finite nonnegative values")
+        if self.relative_play_deg is None or not all(math.isfinite(v) and v >= 0 for v in (
+            self.relative_delay_s, self.relative_track_deg_s,
+        )):
+            raise ValueError("Relative model parameters must be finite and nonnegative")
         if not self.unstick_amplitudes_deg or not all(
             math.isfinite(amplitude) and amplitude > 0.0 for amplitude in self.unstick_amplitudes_deg
         ):
