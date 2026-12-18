@@ -169,7 +169,7 @@ class ControlConfig:
     relative_speed_mm_s: float = 60.0
     relative_start_xy_mm: Optional[List[float]] = None
     relative_delay_s: float = 0.18
-    relative_predict: bool = False  # act on the velocity the commands already sent will produce
+    relative_predict: bool = True  # act on the velocity the commands already sent will produce
     relative_play_deg: List[float] = field(default_factory=lambda: [2.26, 2.99])
     relative_track_deg_s: float = 0.1
 
