@@ -16,7 +16,7 @@ import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import ttk
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -88,6 +88,23 @@ def open_camera(cfg: SystemConfig, camera_override: Optional[int] = None) -> cv2
     return last_cap
 
 
+def open_video_source(cfg: SystemConfig, camera_override: Optional[int] = None) -> Any:
+    """Open either the USB webcam or iMuninn iPhone stream according to config/CLI."""
+    if camera_override is None and cfg.camera.source in ("phone_usb", "phone_wifi"):
+        from tools.phone_camera import PhoneCapture
+
+        target = "usb" if cfg.camera.source == "phone_usb" else cfg.camera.phone_address.strip()
+        if not target:
+            raise RuntimeError("camera.source is 'phone_wifi' but camera.phone_address is empty")
+        return PhoneCapture(
+            target=target,
+            video_format=cfg.camera.phone_format,
+            stabilization=cfg.camera.phone_stabilization,
+            lens=cfg.camera.phone_lens or None,
+        )
+    return open_camera(cfg, camera_override)
+
+
 def is_in_geofence(
     x_mm: float,
     y_mm: float,
@@ -106,6 +123,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Autonomous Robotic Labyrinth Solver (Closed-Loop)")
     parser.add_argument("--config", type=str, default=str(DEFAULT_CONFIG_PATH))
     parser.add_argument("--camera", type=int, default=None)
+    parser.add_argument("--phone", type=str, default=None, help="iMuninn phone target: 'usb' or IP address")
+    parser.add_argument("--phone-format", type=str, default=None, help="iMuninn format WxH@fps, e.g. 1440x1080@60")
     parser.add_argument("--backend", type=str, default=None, choices=["enrico", "zephyr", "mock"])
     parser.add_argument("--port", type=str, default=None)
     parser.add_argument("--dry-run", action="store_true", help="Force MockActuator (no serial hardware)")
@@ -120,6 +139,17 @@ def main() -> None:
     args = parser.parse_args()
 
     cfg = SystemConfig.load(args.config)
+    if args.camera is not None:
+        cfg.camera.source = "webcam"
+        cfg.camera.index = args.camera
+    elif args.phone is not None:
+        if args.phone.lower() == "usb":
+            cfg.camera.source = "phone_usb"
+        else:
+            cfg.camera.source = "phone_wifi"
+            cfg.camera.phone_address = args.phone
+    if args.phone_format is not None:
+        cfg.camera.phone_format = args.phone_format
     backend = "mock" if args.dry_run else (args.backend or cfg.actuator.backend)
     port = args.port or cfg.actuator.port
 
@@ -142,8 +172,8 @@ def main() -> None:
         actuator.connect()
         print("[INFO] Actuator connected (starts PWM OFF; press 'r' to arm, 'd'/SPACE to stop PWM).")
 
-    print(f"[INFO] Opening webcam (backend={backend}, port={port})...")
-    cam_holder: List[ThreadedCamera] = [ThreadedCamera(open_camera(cfg, args.camera))]
+    print(f"[INFO] Opening camera source={cfg.camera.source} (backend={backend}, port={port})...")
+    cam_holder: List[Optional[ThreadedCamera]] = [ThreadedCamera(open_video_source(cfg, args.camera))]
 
     maze_map: Optional[MazeMap] = None
     cached_wall_tint: Optional[np.ndarray] = None
@@ -190,6 +220,7 @@ def main() -> None:
     last_dyn_h_status = "STATIC"
     offpath_since_t: Optional[float] = None
     last_auto_replan_t = 0.0
+    last_replan_pos: Optional[Tuple[float, float]] = None
     last_tracked_wp_idx = -1
     solver_toast_text = ""
     solver_toast_tone = "accent"
@@ -224,13 +255,14 @@ def main() -> None:
         ui_dirty = True
 
     def _invalidate_maze_and_plan() -> None:
-        nonlocal maze_map, cached_wall_tint, cached_edt_color, plan, plan_gen, plan_in_progress, pending_plan, ui_dirty
+        nonlocal maze_map, cached_wall_tint, cached_edt_color, plan, plan_gen, plan_in_progress, pending_plan, ui_dirty, last_replan_pos
         maze_map = None
         cached_wall_tint = None
         cached_edt_color = None
         plan_gen += 1
         plan = None
         plan_in_progress = False
+        last_replan_pos = None
         with plan_lock:
             pending_plan = None
         wp_mgr.set_waypoints([])
@@ -406,7 +438,7 @@ def main() -> None:
         telemetry.set("Solver Mode", mode_tag)
 
     def on_board_click(ix: int, iy: int) -> None:
-        nonlocal goal_mm, plan, plan_gen, plan_in_progress, pending_plan, ui_dirty
+        nonlocal goal_mm, plan, plan_gen, plan_in_progress, pending_plan, ui_dirty, last_replan_pos
         is_open_plate = open_plate_var.get()
         gx_mm = ix * cfg.board.mm_per_px
         gy_mm = iy * cfg.board.mm_per_px
@@ -418,6 +450,7 @@ def main() -> None:
         plan_gen += 1
         plan = None
         plan_in_progress = False
+        last_replan_pos = None
         with plan_lock:
             pending_plan = None
         if is_open_plate and last_ball_found:
@@ -510,17 +543,40 @@ def main() -> None:
             mark_dirty()
             print("[INFO] Closed-loop PID RESUMED.")
 
-    def reconnect_camera() -> None:
+    def reconnect_camera() -> Tuple[bool, str]:
         nonlocal last_frame_seq, latest_frame, latest_rect
         if pwm_active:
             stop_pwm()
-        cam_holder[0].stop_and_release()
-        cam_holder[0] = ThreadedCamera(open_camera(cfg, args.camera))
+        if cam_holder[0] is not None:
+            cam_holder[0].stop_and_release()
+            cam_holder[0] = None
         last_frame_seq = -1
         latest_frame = None
         latest_rect = None
-        mark_dirty()
-        print("[INFO] Webcam reconnected cleanly.")
+        _invalidate_maze_and_plan()
+        try:
+            new_cap = open_video_source(cfg, None)
+            cam_holder[0] = ThreadedCamera(new_cap)
+            is_phone = cfg.camera.source != "webcam"
+            calib_tab.sync_camera_ui(is_phone=is_phone, locked=False)
+            mark_dirty()
+            desc = f"{cfg.camera.source} {cfg.camera.phone_format if is_phone else cfg.camera.index}"
+            print(f"[INFO] Camera reconnected cleanly ({desc}).")
+            return True, f"CAM READY ({desc})"
+        except Exception as exc:
+            print(f"[WARN] Camera reconnect failed: {exc}")
+            calib_tab.sync_camera_ui(is_phone=False, locked=False)
+            mark_dirty()
+            return False, f"CAM ERR: {exc}"
+
+    def toggle_phone_locks(locked: bool) -> Tuple[bool, str]:
+        cam = cam_holder[0]
+        if cam is None or not hasattr(cam._cap, "set_camera_locks"):
+            return False, "NO PHONE STREAM"
+        try:
+            return cam._cap.set_camera_locks(locked)
+        except Exception as exc:
+            return False, f"LOCK ERR: {exc}"
 
     def recalibrate_h() -> None:
         if latest_frame is None:
@@ -796,7 +852,9 @@ def main() -> None:
         on_save=_save_all_config,
         on_vision_changed=_on_calib_vision_changed,
         on_reconnect_cam=reconnect_camera,
+        on_toggle_phone_locks=toggle_phone_locks,
     )
+    calib_tab.sync_camera_ui(is_phone=(cfg.camera.source != "webcam"), locked=False)
 
     # Start on Tab 1 (Calibration) if --calibrate or no H yet, else Tab 2 (Solver)
     initial_tab = 0 if (args.calibrate or vision.H is None) else 1
@@ -875,16 +933,28 @@ def main() -> None:
     root.protocol("WM_DELETE_WINDOW", on_close)
     root.bind("<KeyPress>", on_key)
 
+    HUD_MIN_INTERVAL_S = 1.0 / 30.0
+    last_hud_render_t = 0.0
+    last_calib_render_t = 0.0
+    pending_ack_rtt_ms = -1.0
+
     def tick() -> None:
         nonlocal t_prev, maze_map, plan, plan_in_progress, pending_plan, plan_gen
         nonlocal last_ball_seen_t, seq_counter, latest_frame, latest_rect
         nonlocal last_frame_seq, ui_dirty, last_ball_found, prev_ball_found, last_fx, last_fy, last_vx, last_vy
         nonlocal last_roll_cmd, last_pitch_cmd, last_cap_ms, last_proc_ms, last_ack_rtt_ms, last_fps
         nonlocal last_failsafe, last_geofence_tripped, last_dyn_h_status
-        nonlocal offpath_since_t, last_auto_replan_t, last_tracked_wp_idx
+        nonlocal offpath_since_t, last_auto_replan_t, last_replan_pos, last_tracked_wp_idx
+        nonlocal last_hud_render_t, last_calib_render_t, pending_ack_rtt_ms
 
         if not running:
             return
+
+        if pwm_active:
+            ack = actuator.poll_ack()
+            if ack is not None:
+                pending_ack_rtt_ms = ack.rtt_ms
+                last_ack_rtt_ms = ack.rtt_ms
 
         tab_idx = active_tab_index()
         is_open_plate = open_plate_var.get()
@@ -913,16 +983,19 @@ def main() -> None:
                     print(f"[WARN] A* found no path to goal {target_mm} ({plan_ms:.2f} ms).")
                 ui_dirty = True
 
-        captured = cam_holder[0].get_latest(last_frame_seq)
+        captured = cam_holder[0].get_latest(last_frame_seq) if cam_holder[0] is not None else None
         if captured is None:
+            now_idle = time.perf_counter()
             if tab_idx == 0 and calib_tab.ui_dirty:
                 calib_tab.ui_dirty = False
+                last_calib_render_t = now_idle
                 calib_tab.render(None, last_fps)
             elif tab_idx == 1 and ui_dirty:
                 ui_dirty = False
+                last_hud_render_t = now_idle
                 render_hud_and_ui()
             if running:
-                root.after(8, tick)
+                root.after(1, tick)
             return
 
         last_frame_seq = captured.seq
@@ -934,12 +1007,18 @@ def main() -> None:
         latest_frame = frame
 
         if tab_idx == 0:
-            calib_tab.ui_dirty = False
-            calib_tab.render(frame, last_fps)
+            now_calib = time.perf_counter()
+            if calib_tab.ui_dirty or (now_calib - last_calib_render_t) >= HUD_MIN_INTERVAL_S:
+                calib_tab.ui_dirty = False
+                last_calib_render_t = now_calib
+                calib_tab.render(frame, last_fps)
+            else:
+                calib_tab.latest_frame = frame
             if running:
-                root.after(8, tick)
+                root.after(1, tick)
             return
 
+        was_ui_dirty = ui_dirty
         ui_dirty = False
         t1 = time.perf_counter()
         cap_ms = captured.capture_ms
@@ -969,7 +1048,7 @@ def main() -> None:
                 video_pane.update_frame(vis)
                 banner.set("NO HOMOGRAPHY — USE CALIBRATION TAB", "red")
                 if running:
-                    root.after(8, tick)
+                    root.after(1, tick)
                 return
 
         rect = vision.rectify(frame)
@@ -1047,13 +1126,26 @@ def main() -> None:
                     offpath_since_t = t4
             else:
                 offpath_since_t = None
+                last_replan_pos = None
 
-            if offpath_since_t is not None and (t4 - offpath_since_t) >= 1.2 and (t4 - last_auto_replan_t) >= 2.5:
+            already_replanned_here = (
+                last_replan_pos is not None
+                and math.hypot(fx - last_replan_pos[0], fy - last_replan_pos[1]) < 15.0
+                and seg_dist <= 25.0
+            )
+            if (
+                offpath_since_t is not None
+                and (not already_replanned_here)
+                and (t4 - offpath_since_t) >= 1.2
+                and (t4 - last_auto_replan_t) >= 2.5
+            ):
                 last_auto_replan_t = t4
+                last_replan_pos = (fx, fy)
                 offpath_since_t = None
                 plan_gen += 1
                 replan_event = 1
-                pid.reset(reset_backlash=False)
+                if seg_dist > 25.0:
+                    pid.reset(reset_backlash=False)
                 _launch_astar_async(plan_gen, maze_map, (fx, fy), goal_mm, rect.copy())
                 reason = "wall-blocked" if wall_blocked else f"off-path {seg_dist:.0f} mm"
                 _solver_toast(f"AUTO-REPLAN ({reason})", "amber", 2.5)
@@ -1135,25 +1227,13 @@ def main() -> None:
                 actuator.send_tilt(roll_cmd, pitch_cmd, seq=seq)
         t6 = time.perf_counter()
 
-        ack_rtt_ms = -1.0
         if pwm_active:
-            if isinstance(actuator, EnricoESP32Actuator) and seq is not None:
-                t_ack_end = t6 + 0.010
-                last_ack = None
-                while time.perf_counter() < t_ack_end:
-                    ack = actuator.poll_ack()
-                    if ack is not None:
-                        last_ack = ack
-                        if ack.seq == seq:
-                            ack_rtt_ms = ack.rtt_ms
-                            break
-                    time.sleep(0.0005)
-                if ack_rtt_ms < 0.0 and last_ack is not None:
-                    ack_rtt_ms = last_ack.rtt_ms
-            else:
-                ack = actuator.poll_ack()
-                if ack is not None:
-                    ack_rtt_ms = ack.rtt_ms
+            ack = actuator.poll_ack()
+            if ack is not None:
+                pending_ack_rtt_ms = ack.rtt_ms
+                last_ack_rtt_ms = ack.rtt_ms
+        ack_rtt_ms = pending_ack_rtt_ms
+        pending_ack_rtt_ms = -1.0
 
         proc_ms = (t6 - t1) * 1000.0
         queue_ms = max(0.0, (t1 - captured.t_end) * 1000.0)
@@ -1234,19 +1314,22 @@ def main() -> None:
         last_failsafe = failsafe
         last_geofence_tripped = geofence_tripped
 
-        render_hud_and_ui()
+        if was_ui_dirty or (t6 - last_hud_render_t) >= HUD_MIN_INTERVAL_S:
+            last_hud_render_t = t6
+            render_hud_and_ui()
 
         if running:
-            root.after(8, tick)
+            root.after(1, tick)
 
     present_window(root)
-    root.after(8, tick)
+    root.after(1, tick)
     try:
         root.mainloop()
     finally:
         running = False
         actuator.close()
-        cam_holder[0].stop_and_release()
+        if cam_holder[0] is not None:
+            cam_holder[0].stop_and_release()
         logger.close_and_summarize()
         try:
             root.destroy()

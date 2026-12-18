@@ -439,9 +439,12 @@ class DecoupledDualPID:
         if self._coast_s > 0.0:
             u_along = 0.0
         else:
-            if 0.0 <= u_unsat <= lim or (u_unsat > lim and ev_along < 0.0) or (u_unsat < 0.0 and ev_along > 0.0):
+            # No reverse drive up to 140 mm/s (preserves backlash & rebound coast);
+            # apply gentle capped braking only on runaway breakaway shots (>140 mm/s).
+            lo_lim = -min(1.5, 0.015 * (v_along - 140.0)) if v_along > 140.0 else 0.0
+            if lo_lim <= u_unsat <= lim or (u_unsat > lim and ev_along < 0.0) or (u_unsat < lo_lim and ev_along > 0.0):
                 self._vel_int_along = proposed
-            u_along = max(0.0, min(lim, eff_rolling_ff + k_vel * ev_along + k_ivel * self._vel_int_along))
+            u_along = max(lo_lim, min(lim, eff_rolling_ff + k_vel * ev_along + k_ivel * self._vel_int_along))
 
         # 3) Cross-path control: quiet inside ±cross_deadband_mm on straight corridors, full 2-D at corners
         if straight_corridor:

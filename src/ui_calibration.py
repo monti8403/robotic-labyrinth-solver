@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 import time
 import tkinter as tk
+from tkinter import ttk
 from typing import Callable, Dict, List, Optional, Tuple
 
 import cv2
@@ -34,6 +35,14 @@ from .ui_tk import (
 from .vision import VisionPipeline, hsv_mask, order_corners_tl_tr_br_bl
 
 WALL_MODES: Tuple[str, ...] = ("otsu", "adaptive", "manual_thresh", "hsv")
+PHONE_FORMATS: Tuple[str, ...] = (
+    "1440x1080@60",
+    "1920x1440@60",
+    "1280x720@60",
+    "1920x1080@60",
+    "1024x768@60",
+    "640x480@60",
+)
 
 
 def count_marker_candidates(mask: np.ndarray, hsv_cfg: HSVRangeConfig) -> int:
@@ -64,7 +73,8 @@ class CalibrationTab:
         vision: VisionPipeline,
         on_save: Callable[[], None],
         on_vision_changed: Callable[[], None],
-        on_reconnect_cam: Optional[Callable[[], None]] = None,
+        on_reconnect_cam: Optional[Callable[[], Optional[Tuple[bool, str]]]] = None,
+        on_toggle_phone_locks: Optional[Callable[[bool], Tuple[bool, str]]] = None,
     ) -> None:
         self.parent = parent
         self.cfg = cfg
@@ -72,6 +82,8 @@ class CalibrationTab:
         self.on_save = on_save
         self.on_vision_changed = on_vision_changed
         self.on_reconnect_cam = on_reconnect_cam
+        self.on_toggle_phone_locks = on_toggle_phone_locks
+        self._phone_locked = False
 
         self.mode: str = "maze" if vision.H is not None else "marker"
         self.manual_mode: bool = False
@@ -106,6 +118,43 @@ class CalibrationTab:
             ["FPS", "Markers Found", "Homography", "Wall Mode", "Ball (x, y)", "Ball (A / C)"],
         )
 
+        self._cam_src_buttons: Dict[str, tk.Button] = {}
+        self._phone_fmt_var = tk.StringVar(value=cfg.camera.phone_format)
+        self._phone_lock_btn: Optional[tk.Button] = None
+        if on_reconnect_cam is not None:
+            cam_card = Card(self.side.body, "Camera Source")
+            cr1 = tk.Frame(cam_card.body, bg=THEME["card"])
+            cr1.pack(fill=tk.X, pady=(0, 4))
+            for src_key, lbl in (("webcam", "USB Webcam"), ("phone_usb", "iPhone USB")):
+                btn = make_button(cr1, lbl, lambda s=src_key: self._select_cam_source(s))
+                btn.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4 if src_key == "webcam" else 0))
+                self._cam_src_buttons[src_key] = btn
+
+            cr2 = tk.Frame(cam_card.body, bg=THEME["card"])
+            cr2.pack(fill=tk.X, pady=(0, 4))
+            tk.Label(
+                cr2, text="iPhone Fmt", width=10, anchor="w", bg=THEME["card"], fg=THEME["muted"], font=FONT_UI
+            ).pack(side=tk.LEFT)
+            fmt_combo = ttk.Combobox(
+                cr2,
+                textvariable=self._phone_fmt_var,
+                values=PHONE_FORMATS,
+                state="readonly",
+                takefocus=0,
+            )
+            fmt_combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
+            fmt_combo.bind("<<ComboboxSelected>>", self._on_phone_fmt_selected)
+
+            cr3 = tk.Frame(cam_card.body, bg=THEME["card"])
+            cr3.pack(fill=tk.X)
+            make_button(cr3, "Apply / Reconnect Cam", self._reconnect_clicked).pack(
+                side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4 if on_toggle_phone_locks else 0)
+            )
+            if on_toggle_phone_locks is not None:
+                self._phone_lock_btn = make_button(cr3, "Lock AE/AF/WB", self._toggle_phone_locks_clicked)
+                self._phone_lock_btn.pack(side=tk.LEFT, fill=tk.X, expand=True)
+            self.sync_camera_ui(is_phone=(cfg.camera.source != "webcam"), locked=False)
+
         # Mode selection & Homography controls
         mode_card = Card(self.side.body, "Calibration Mode & Homography")
         self._mode_buttons: Dict[str, tk.Button] = {}
@@ -136,11 +185,7 @@ class CalibrationTab:
         r4.pack(fill=tk.X, pady=(0, 4))
         make_button(
             r4, "Save Config (s)", self._save_clicked, bg=THEME["accent"], fg="#0B1220"
-        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4 if on_reconnect_cam else 0))
-        if on_reconnect_cam is not None:
-            make_button(r4, "Reconnect Cam", self._reconnect_clicked).pack(
-                side=tk.LEFT, fill=tk.X, expand=True
-            )
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         self.grid_var = tk.BooleanVar(value=False)
         make_checkbutton(mode_card.body, "Show distortion grid", self.grid_var, self._mark_dirty).pack(fill=tk.X)
@@ -403,6 +448,55 @@ class CalibrationTab:
             print("[INFO] Manual 4-click homography calibrated! Press 's' to save.")
         self.ui_dirty = True
 
+    def _select_cam_source(self, source: str) -> None:
+        self.cfg.camera.source = source
+        self._phone_locked = False
+        self.sync_camera_ui(is_phone=(source != "webcam"), locked=False)
+        self._toast(f"SELECTED {source.upper()} — click Apply / Reconnect", "accent", 3.0)
+
+    def _on_phone_fmt_selected(self, _event: tk.Event) -> None:  # type: ignore[type-arg]
+        fmt = self._phone_fmt_var.get().strip()
+        if fmt:
+            self.cfg.camera.phone_format = fmt
+            self._toast(f"iPHONE FMT: {fmt} — click Apply / Reconnect", "accent", 3.0)
+
+    def sync_camera_ui(self, is_phone: bool, locked: bool = False) -> None:
+        self._phone_locked = bool(locked) if is_phone else False
+        for src_key, btn in self._cam_src_buttons.items():
+            active = (src_key == "webcam" and self.cfg.camera.source == "webcam") or (
+                src_key == "phone_usb" and self.cfg.camera.source == "phone_usb"
+            )
+            btn.configure(
+                bg=THEME["accent"] if active else THEME["card_hover"],
+                fg="#0B1220" if active else THEME["fg"],
+            )
+        if self._phone_lock_btn is not None:
+            if not is_phone:
+                self._phone_lock_btn.configure(
+                    text="Lock AE/AF/WB",
+                    bg=THEME["card_hover"],
+                    fg=THEME["muted"],
+                    state=tk.DISABLED,
+                )
+            else:
+                self._phone_lock_btn.configure(
+                    text="Unlock AE/AF/WB" if self._phone_locked else "Lock AE/AF/WB",
+                    bg=THEME["amber_dark"] if self._phone_locked else THEME["card_hover"],
+                    fg="#FFFBEB" if self._phone_locked else THEME["fg"],
+                    state=tk.NORMAL,
+                )
+
+    def _toggle_phone_locks_clicked(self) -> None:
+        if self.on_toggle_phone_locks is None:
+            return
+        target = not self._phone_locked
+        ok, msg = self.on_toggle_phone_locks(target)
+        if ok:
+            self.sync_camera_ui(is_phone=True, locked=target)
+            self._toast(msg, "amber" if target else "green", 3.0)
+        else:
+            self._toast(msg, "red", 4.0)
+
     def _save_clicked(self) -> None:
         self.on_save()
         self._toast("CONFIG SAVED", "green", 2.5)
@@ -410,8 +504,12 @@ class CalibrationTab:
     def _reconnect_clicked(self) -> None:
         if self.on_reconnect_cam is not None:
             self._toast("RECONNECTING CAMERA...", "amber", 2.0)
-            self.on_reconnect_cam()
-            self._toast("CAMERA RECONNECTED", "green", 2.5)
+            res = self.on_reconnect_cam()
+            if isinstance(res, tuple) and len(res) == 2:
+                ok, msg = res
+                self._toast(msg, "green" if ok else "red", 3.5)
+            else:
+                self._toast("CAMERA RECONNECTED", "green", 2.5)
 
     def handle_key(self, ch: str) -> bool:
         if ch == "1":

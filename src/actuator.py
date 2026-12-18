@@ -222,6 +222,8 @@ class EnricoESP32Actuator(Actuator):
 
     def stop(self) -> None:
         self.enabled = False
+        self._sent_ts.clear()
+        self._latest_ack = None
         if self.ser is not None:
             try:
                 self._write("P\n")

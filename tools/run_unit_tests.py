@@ -23,7 +23,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.actuator import closed_form_ik_deg
-from src.config import SystemConfig
+from src.config import CameraConfig, SystemConfig
 from src.control import BacklashCompensator, CarrotTracker, DecoupledDualPID, WaypointManager
 from src.logger import CSV_COLUMNS, RunLogger
 from src.planner import plan_centerline_astar, point_to_segment_dist_mm
@@ -1072,6 +1072,56 @@ def test_goal_recovery() -> None:
     print("[PASS] Goal hold hysteresis, blocked LOS and reacquisition")
 
 
+def test_phone_config_and_camera_compat() -> None:
+    """Verify additive CameraConfig fields, frozen webcam config, and phone_config.json preset."""
+    cam_def = CameraConfig()
+    assert cam_def.source == "webcam"
+    assert cam_def.phone_format == "1440x1080@60"
+    assert cam_def.phone_stabilization == "off"
+    assert cam_def.phone_lens == "wide"
+
+    sys_cfg = SystemConfig.load(ROOT / "config" / "system_config.json")
+    assert sys_cfg.camera.source == "webcam"
+
+    phone_cfg = SystemConfig.load(ROOT / "config" / "phone_config.json")
+    assert phone_cfg.camera.source == "phone_usb"
+    assert phone_cfg.camera.phone_format == "1440x1080@60"
+    assert phone_cfg.camera.phone_stabilization == "off"
+    assert phone_cfg.camera.phone_lens == "wide"
+    assert phone_cfg.actuator.port == "COM7"
+    assert phone_cfg.board.cached_homography is None
+    assert phone_cfg.board.manual_corners_px is None
+    for field_name in (
+        "kp",
+        "ki",
+        "kd",
+        "integral_limit",
+        "path_frame_control",
+        "roll_trim_deg",
+        "pitch_trim_deg",
+        "backlash_roll_deg",
+        "backlash_pitch_deg",
+    ):
+        assert getattr(phone_cfg.control, field_name) == getattr(sys_cfg.control, field_name), field_name
+
+    # Verify gentle high-speed overspeed braking (>140 mm/s) without breaking <=140 mm/s coast
+    c = SystemConfig().control
+    c.controller_mode = "cascade_vel"
+    c.path_frame_control = True
+    c.kp, c.ki, c.kd = 0.015, 0.006, 0.012
+    c.cascade_v_max_mm_s = 42.0
+    c.rolling_ff_deg = 0.4
+    pid = DecoupledDualPID(c)
+    out_125 = pid.update((132.0, 50.0), (100.0, 50.0), (125.0, 0.0), 1 / 60, (1.0, 0.0), 100.0, True)
+    assert out_125.u_along_deg == 0.0
+    out_180 = pid.update((132.0, 50.0), (100.0, 50.0), (180.0, 0.0), 1 / 60, (1.0, 0.0), 100.0, True)
+    assert math.isclose(out_180.u_along_deg, -0.60, abs_tol=1e-6), out_180.u_along_deg
+    out_260 = pid.update((132.0, 50.0), (100.0, 50.0), (260.0, 0.0), 1 / 60, (1.0, 0.0), 100.0, True)
+    assert math.isclose(out_260.u_along_deg, -1.50, abs_tol=1e-6), out_260.u_along_deg
+    assert pid._vel_int_along >= 0.0, f"Expected no negative integral windup, got {pid._vel_int_along}"
+    print("[PASS] CameraConfig additive defaults, phone_config.json & >140 mm/s soft braking verified")
+
+
 if __name__ == "__main__":
     test_closed_form_ik()
     test_synthetic_vision_and_planner()
@@ -1096,4 +1146,5 @@ if __name__ == "__main__":
     test_stall_boost()
     test_path_rebound()
     test_goal_recovery()
+    test_phone_config_and_camera_compat()
     print("\nALL UNIT TESTS PASSED.")

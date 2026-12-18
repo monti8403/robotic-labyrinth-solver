@@ -21,6 +21,7 @@ import argparse
 import asyncio
 import queue
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Iterator, Optional, Tuple
@@ -61,10 +62,19 @@ class LowDelayDecoder:
 
 
 class PhoneCapture:
-    def __init__(self, target: str = "usb", video_format: str = DEFAULT_FORMAT) -> None:
+    def __init__(
+        self,
+        target: str = "usb",
+        video_format: str = DEFAULT_FORMAT,
+        stabilization: str = "off",
+        lens: Optional[str] = None,
+    ) -> None:
         self._queue: queue.Queue = queue.Queue()
         self._decoder: Optional[LowDelayDecoder] = None
         self._last_seq: Optional[int] = None
+        self._closed = threading.Event()
+        self._dev_lock = threading.Lock()
+        self.locks_enabled = False
         self.arrival_ms = self.decoded_ms = float("nan")
         if target == "usb":
             # The forwarded port is TCP only, so every stream goes through the WebSocket.
@@ -75,6 +85,10 @@ class PhoneCapture:
         try:
             self._set("session.mode", "camera")
             self._set("rgb.enabled", True)
+            if lens:
+                self._set("rgb.lens", lens)
+            if stabilization:
+                self._set("rgb.stabilization", stabilization)
             self._set("rgb.camera_format", video_format)
             self.dev.on("rgb", lambda s: self._queue.put((time.perf_counter_ns(), s)))
             self.dev.start()
@@ -94,12 +108,22 @@ class PhoneCapture:
                 raise RuntimeError(f"Phone rejected {key}={value}: {field.reason}. Choices: {choices}")
 
     def read(self) -> Tuple[bool, Optional[np.ndarray]]:
-        """Next decoded frame, or (False, None) after 2 s without one."""
-        while True:
-            try:
-                t_arrival, sample = self._queue.get(timeout=2.0)
-            except queue.Empty:
+        """Next decoded frame, or (False, None) after 2 s without one or on close."""
+        while not self._closed.is_set():
+            deadline = time.monotonic() + 2.0
+            sample_item = None
+            while not self._closed.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return False, None
+                try:
+                    sample_item = self._queue.get(timeout=min(0.1, remaining))
+                    break
+                except queue.Empty:
+                    continue
+            if self._closed.is_set() or sample_item is None:
                 return False, None
+            t_arrival, sample = sample_item
             # After a lost frame the references are gone: restart from the next keyframe.
             if self._last_seq is not None and sample.header.seq != self._last_seq + 1:
                 self._decoder = None
@@ -113,12 +137,54 @@ class PhoneCapture:
                 self.decoded_ms = (time.perf_counter_ns() - t_capture) / 1e6
                 self.arrival_ms = (t_arrival - t_capture) / 1e6
                 return True, image
+        return False, None
+
+    def set_camera_locks(self, locked: bool) -> Tuple[bool, str]:
+        """Toggle iMuninn exposure, focus, and white balance between 'locked' and 'auto'."""
+        mode = "locked" if locked else "auto"
+        applied = []
+        errors = []
+        with self._dev_lock:
+            if self._closed.is_set():
+                return False, "CAM CLOSED"
+            for key, tag in (
+                ("rgb.exposure_mode", "AE"),
+                ("rgb.focus_mode", "AF"),
+                ("rgb.white_balance_mode", "WB"),
+            ):
+                try:
+                    res = self.dev.set(key, mode)
+                    rejected = [
+                        f.reason
+                        for f in res.fields
+                        if f.status == pb.ConfigResult.FieldResult.STATUS_REJECTED
+                    ]
+                    if rejected:
+                        errors.append(f"{tag}:{rejected[0]}")
+                    else:
+                        applied.append(tag)
+                except Exception as exc:
+                    errors.append(f"{tag}:{exc}")
+            if applied:
+                self.locks_enabled = bool(locked)
+                label = "LOCKED" if locked else "AUTO"
+                suffix = f" (err: {', '.join(errors)})" if errors else ""
+                return True, f"{label} ({'/'.join(applied)}){suffix}"
+            return False, f"LOCK ERR ({', '.join(errors) or 'unknown'})"
 
     def release(self) -> None:
-        try:
-            self.dev.stop()
-        finally:
-            self.dev.close()
+        if self._closed.is_set():
+            return
+        self._closed.set()
+        with self._dev_lock:
+            try:
+                self.dev.stop()
+            except Exception:
+                pass
+            try:
+                self.dev.close()
+            except Exception:
+                pass
 
 
 def self_test() -> None:

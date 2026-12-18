@@ -22,6 +22,11 @@ class CameraConfig:
     exposure: float = -6.0
     camera_matrix: Optional[List[List[float]]] = None
     dist_coeffs: Optional[List[float]] = None
+    source: str = "webcam"  # "webcam" | "phone_usb" | "phone_wifi"
+    phone_address: str = ""
+    phone_format: str = "1440x1080@60"
+    phone_stabilization: str = "off"
+    phone_lens: str = "wide"
 
 
 @dataclass
