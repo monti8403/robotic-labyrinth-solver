@@ -365,3 +365,21 @@ Branch `feat/iphone-studio-integration` (`config/phone_config.json`, `stabilizat
 | B3 | | | | | |
 
 **Kalman defaults (provisional).** Offline replay of `closedloop_enrico_20261218_162258.csv`: second differences of the raw position while the ball was stopped give a white noise of 0.020-0.028 mm, so `kalman_sigma_r_mm` is 0.03. With `kalman_sigma_a_mm_s2` 50 the velocity lags a non-causal local quadratic fit by about 26 ms (logged EMA about 40 ms), and the speed RMS while stopped is 1.5 mm/s (EMA 1.2 mm/s). The ball moved for only a few seconds of that run. No ground-truth velocity is available.
+
+---
+
+## Dec 18 Evening Bench & Forensic Comparison vs Dec 13 (`84c3ca7` / `182041.csv`)
+
+1. **Mechanical Backlash & Loaded Trim Sweep (`181044`):** [`backlash_phone_20261218_181044.csv`](./bench_data/backlash_phone_20261218_181044.csv) / [`backlash_phone_20261218_181044.png`](./bench_data/backlash_phone_20261218_181044.png) (`N = 186` per axis, `span ±3.0°`, `step 0.2°`):
+   - **Roll:** `backlash_roll_deg = 2.26°` (Dec 13: `2.24°`), `gain = 1.09` (Dec 13: `1.23`), `max stick-slip step = 0.42°`, phone-loaded `trim = +1.36°`.
+   - **Pitch:** `backlash_pitch_deg = 2.99°` (Dec 13: `3.10°`), `gain = 1.10` (Dec 13: `1.16`), `max stick-slip step = 0.55°`, phone-loaded `trim = +1.64°`.
+   - **Important physical note:** Phone weight (~180 g) on the plate deflects the linkage by ~`+0.7–1.0°` (same loaded vs unloaded shift seen in Dec 13 Session 6: `+1.18°` with phone vs `+0.48°/+0.63°` zero-ball unloaded), so unloaded zero-ball trim must always be verified in `HOLD` without the phone.
+2. **Kalman + Unstick Pulses (`171231`):** [`closedloop_enrico_20261218_171231.csv`](./bench_data/closedloop_enrico_20261218_171231.csv) (`N = 10,154`, `172.3 s`, `58.92 Hz`, `ACK = 22.37 ms` mean / `42.93 ms` p95, `t_optical = 26.33 ms`): `2` completed legs (`91.9 s`, `22.3 s`; `3` goal transitions), `0` sat, `3` replans, `1.28 flips/s`, `44.5%` stalled overall (`16.0%` / `3.8 s` max Leg 1; `38.6%` / `5.3 s` max Leg 2).
+3. **Final Integration Run (`181112`):** [`closedloop_enrico_20261218_181112.csv`](./bench_data/closedloop_enrico_20261218_181112.csv) (`feat/final-integration-kalman-unstick`, `trim=+1.36/+1.64`, `bk=2.26/2.99`): `N = 14,809`, `251.9 s`, `58.75 Hz`, `ACK = 18.08 ms` mean / `35.30 ms` p95, `t_optical = 25.65 ms`, `115` drops (`0.78%`), `22` sat, `11` replans, `0.83 flips/s`, `52.5%` stalled, `1× GOAL REACHED` (`174.49 s`), `cmd_sent = 7,737 / 14,809` (`30.7 Hz` actual UART rate).
+4. **Forensic Root Causes of Regression vs Dec 13 (`84c3ca7` / `182041.csv`):**
+   - **Active corner braking removed in `f18c08f`:** `lo_lim = -lim` above `0.7·Vmax` (`29.4 mm/s`) was replaced by `lo_lim = 0.0` up to `140 mm/s`. Active braking frames while moving (`v > 20 mm/s`, `u_along < -0.1°`) dropped from **`29.2%`** (`182041.csv`) to **`5.5%`** (`181112.csv`), increasing corner overshoots (`off-path 50–77 mm`) and `11` replans.
+   - **Unstick square-wave kicks multiplied backlash reversals:** `0.43 flips/s` overall (`0.02–0.09 flips/s` on completed legs in `182041.csv`) vs **`1.28 flips/s`** (`171231`) and **`0.83 flips/s`** (`181112`).
+   - **Loaded vs unloaded trim offset:** Phone-loaded `+1.36° / +1.64°` tilts the plate backward when the ~180 g phone is replaced by the `4.35 g` ball.
+   - **60 Hz UART collisions with ESP32 `e0r2` 50 Hz `ledc_update_duty()`:** `ACK` RTT rose `4×` from **`4.8 ms` mean / `5.9 ms` p95** (`20.4 Hz` webcam, `182041`) to **`18.1–22.4 ms` mean / `35.3–42.9 ms` p95** (`59 Hz` iPhone, `30.7 Hz` irregular `cmd_sent`).
+   - **~10% mechanical tilt gain drop:** `roll 1.23 → 1.09`, `pitch 1.16 → 1.10`.
+   - **Recommended next bench check:** Test restoring `84c3ca7` (`Path-Frame v2` with `0.7·Vmax` active corner braking, no `unstick_pulses`, zero-ball `HOLD` trim) paired with real `backlash_roll = 2.26°` and ~20–25 Hz UART send pacing.

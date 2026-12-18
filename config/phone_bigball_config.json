@@ -23,18 +23,18 @@
     "manual_corners_px": null,
     "cached_homography": [
       [
-        0.5143157316603469,
-        -0.010422194943677856,
-        -199.23930338812036
+        0.49183797712381033,
+        -0.014920582220172911,
+        -192.47686296852694
       ],
       [
-        -0.003912761199749402,
-        0.5235125636639364,
-        -67.5299324412115
+        -0.006676847958467374,
+        0.5023858152551999,
+        -64.18840066305707
       ],
       [
-        -1.5501487886600995e-05,
-        -2.6587035256302443e-05,
+        -4.415301488377927e-05,
+        -4.207103210000442e-05,
         1.0
       ]
     ],
@@ -112,10 +112,10 @@
     "invert_x": true,
     "invert_y": true,
     "swap_xy": false,
-    "roll_trim_deg": 0.48,
-    "pitch_trim_deg": 0.63,
-    "backlash_roll_deg": 3.0,
-    "backlash_pitch_deg": 3.0,
+    "roll_trim_deg": 1.36,
+    "pitch_trim_deg": 1.64,
+    "backlash_roll_deg": 2.26,
+    "backlash_pitch_deg": 2.99,
     "backlash_hysteresis_deg": 0.35,
     "backlash_ramp_deg": 3.0,
     "controller_mode": "cascade_vel",
