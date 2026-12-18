@@ -28,6 +28,9 @@ class ControlOutput:
     u_along_deg: float = 0.0
     u_cross_deg: float = 0.0
     stall_boost: bool = False
+    anti_stall_deg: float = 0.0
+    anti_stall_state: str = "IDLE"
+    stall_limit_hit: bool = False
 
 
 class SingleAxisPID:
@@ -182,6 +185,255 @@ class BacklashCompensator:
         return cmd_deg + 0.5 * self.backlash_deg * self._direction
 
 
+class AntiStallController:
+    """Progressive tilt-boost anti-stall state machine for static-friction / deadband recovery.
+
+    Monitors filtered ball displacement around a spatial anchor (immune to isolated 1-frame
+    velocity-noise spikes at 60 Hz). When the ball remains trapped within ``move_thresh_mm``
+    for ``stall_time_s`` without reaching the goal, it adds stepped extra tilt ``step_deg``
+    every ``step_period_s`` strictly along the active commanded / path direction up to
+    ``max_extra_deg`` (and bounded by ``total_cap_deg <= tilt_max_deg``).
+
+    On confirmed breakaway (``release_disp_mm``), extra tilt decays smoothly (faster at high
+    breakaway speeds) into a short cooldown to prevent both slingshot overshoot and immediate
+    re-stalling. If the ball stays immobile at the cap for ``max_hold_s``, it safely releases
+    the extra effort and enters a thermal/safety cooldown (locking after ``max_cycles`` failed
+    attempts at the same physical spot until the ball moves or the goal changes).
+    """
+
+    def __init__(self, cfg: ControlConfig) -> None:
+        self.enabled: bool = False
+        self.move_thresh_mm: float = 1.5
+        self.release_disp_mm: float = 4.0
+        self.stall_time_s: float = 2.5
+        self.step_deg: float = 0.25
+        self.step_period_s: float = 0.5
+        self.max_extra_deg: float = 2.0
+        self.total_cap_deg: float = 5.5
+        self.max_hold_s: float = 3.0
+        self.release_rate_deg_s: float = 3.0
+        self.fast_release_speed_mm_s: float = 50.0
+        self.fast_release_rate_deg_s: float = 10.0
+        self.cooldown_s: float = 1.0
+        self.max_fail_cooldown_s: float = 5.0
+        self.max_cycles: int = 2
+        self.state: str = "IDLE"
+        self.extra_deg: float = 0.0
+        self._anchor_pos: Optional[Tuple[float, float]] = None
+        self._stall_anchor: Optional[Tuple[float, float]] = None
+        self._stall_timer_s: float = 0.0
+        self._step_timer_s: float = 0.0
+        self._hold_timer_s: float = 0.0
+        self._cooldown_s: float = 0.0
+        self._output_saturated: bool = False
+        self._fail_release: bool = False
+        self._fail_cycles: int = 0
+        self._fail_spot: Optional[Tuple[float, float]] = None
+        self.sync_from_config(cfg)
+
+    def sync_from_config(self, cfg: ControlConfig) -> None:
+        was_enabled = self.enabled
+        self.enabled = bool(getattr(cfg, "anti_stall_enabled", False))
+        self.move_thresh_mm = max(0.1, float(getattr(cfg, "anti_stall_move_thresh_mm", 1.5)))
+        self.release_disp_mm = max(self.move_thresh_mm + 0.5, float(getattr(cfg, "anti_stall_release_disp_mm", 4.0)))
+        self.stall_time_s = max(0.1, float(getattr(cfg, "anti_stall_time_s", 2.5)))
+        self.step_deg = max(0.05, float(getattr(cfg, "anti_stall_step_deg", 0.25)))
+        self.step_period_s = max(0.05, float(getattr(cfg, "anti_stall_step_period_s", 0.5)))
+        self.max_extra_deg = max(0.0, float(getattr(cfg, "anti_stall_max_extra_deg", 2.0)))
+        self.total_cap_deg = min(
+            abs(float(cfg.tilt_max_deg)),
+            max(0.5, abs(float(getattr(cfg, "anti_stall_total_cap_deg", 5.5)))),
+        )
+        self.max_hold_s = max(0.2, float(getattr(cfg, "anti_stall_max_hold_s", 3.0)))
+        self.release_rate_deg_s = max(0.2, float(getattr(cfg, "anti_stall_release_rate_deg_s", 3.0)))
+        self.fast_release_speed_mm_s = max(5.0, float(getattr(cfg, "anti_stall_fast_release_speed_mm_s", 50.0)))
+        self.fast_release_rate_deg_s = max(
+            self.release_rate_deg_s, float(getattr(cfg, "anti_stall_fast_release_rate_deg_s", 10.0))
+        )
+        self.cooldown_s = max(0.0, float(getattr(cfg, "anti_stall_cooldown_s", 1.0)))
+        self.max_fail_cooldown_s = max(self.cooldown_s, float(getattr(cfg, "anti_stall_max_fail_cooldown_s", 5.0)))
+        self.max_cycles = max(1, int(getattr(cfg, "anti_stall_max_cycles", 2)))
+        if was_enabled and not self.enabled:
+            self.reset()
+        elif self.extra_deg > self.max_extra_deg:
+            self.extra_deg = self.max_extra_deg
+
+    def reset(self) -> None:
+        self.state = "IDLE"
+        self.extra_deg = 0.0
+        self._anchor_pos = None
+        self._stall_anchor = None
+        self._stall_timer_s = 0.0
+        self._step_timer_s = 0.0
+        self._hold_timer_s = 0.0
+        self._cooldown_s = 0.0
+        self._output_saturated = False
+        self._fail_release = False
+        self._fail_cycles = 0
+        self._fail_spot = None
+
+    def set_output_saturated(self, saturated: bool) -> None:
+        self._output_saturated = bool(saturated)
+
+    def update(
+        self,
+        pos_xy_mm: Tuple[float, float],
+        vel_xy_mm_s: Tuple[float, float],
+        dt_s: float,
+        *,
+        active: bool,
+        goal_reached: bool,
+        dir_unit: Optional[Tuple[float, float]] = None,
+    ) -> Tuple[float, str, bool]:
+        """Advance anti-stall state machine. Returns ``(extra_deg, state, limit_hit_event)``."""
+        if not self.enabled or self.max_extra_deg <= 1e-9:
+            if self.state != "IDLE" or self.extra_deg != 0.0:
+                self.reset()
+            return 0.0, "IDLE", False
+
+        if goal_reached:
+            self.reset()
+            return 0.0, "IDLE", False
+
+        if not active:
+            if self.state in ("RAMPING", "MAX_HOLD", "RELEASING"):
+                self.extra_deg = 0.0
+                self.state = "IDLE"
+                self._stall_timer_s = 0.0
+                self._step_timer_s = 0.0
+                self._hold_timer_s = 0.0
+                self._stall_anchor = None
+                self._output_saturated = False
+            elif self.state == "IDLE":
+                self._anchor_pos = pos_xy_mm
+                self._stall_timer_s = 0.0
+            return 0.0, self.state, False
+
+        if dt_s <= 0.0 or dt_s > 0.25:
+            return self.extra_deg, self.state, False
+
+        limit_hit = False
+        vx, vy = vel_xy_mm_s
+        speed = math.hypot(vx, vy)
+
+        if self.state == "LIMIT_STOP":
+            if (
+                self._fail_spot is not None
+                and math.hypot(pos_xy_mm[0] - self._fail_spot[0], pos_xy_mm[1] - self._fail_spot[1]) > 10.0
+            ):
+                self.reset()
+                self._anchor_pos = pos_xy_mm
+            return 0.0, self.state, False
+
+        if self.state == "COOLDOWN":
+            self._cooldown_s = max(0.0, self._cooldown_s - dt_s)
+            self._anchor_pos = pos_xy_mm
+            self._stall_timer_s = 0.0
+            if self._cooldown_s <= 0.0:
+                self.state = "IDLE"
+            return 0.0, self.state, False
+
+        if self.state == "RELEASING":
+            v_along = (vx * dir_unit[0] + vy * dir_unit[1]) if dir_unit is not None else speed
+            eff_speed = max(abs(v_along), speed)
+            rate = self.fast_release_rate_deg_s if eff_speed >= self.fast_release_speed_mm_s else self.release_rate_deg_s
+            self.extra_deg = max(0.0, self.extra_deg - rate * dt_s)
+            self._anchor_pos = pos_xy_mm
+            self._stall_timer_s = 0.0
+            if self.extra_deg <= 1e-6:
+                self.extra_deg = 0.0
+                self._output_saturated = False
+                if self._fail_release:
+                    self._fail_release = False
+                    if self._fail_cycles >= self.max_cycles:
+                        self.state = "LIMIT_STOP"
+                    else:
+                        self.state = "COOLDOWN"
+                        self._cooldown_s = self.max_fail_cooldown_s
+                else:
+                    if self.cooldown_s > 0.0:
+                        self.state = "COOLDOWN"
+                        self._cooldown_s = self.cooldown_s
+                    else:
+                        self.state = "IDLE"
+            return self.extra_deg, self.state, False
+
+        if self.state == "IDLE":
+            if self._anchor_pos is None:
+                self._anchor_pos = pos_xy_mm
+                self._stall_timer_s = 0.0
+                return 0.0, "IDLE", False
+
+            disp = math.hypot(pos_xy_mm[0] - self._anchor_pos[0], pos_xy_mm[1] - self._anchor_pos[1])
+            if disp > self.move_thresh_mm:
+                self._anchor_pos = pos_xy_mm
+                self._stall_timer_s = 0.0
+                if (
+                    self._fail_spot is not None
+                    and math.hypot(pos_xy_mm[0] - self._fail_spot[0], pos_xy_mm[1] - self._fail_spot[1]) > 10.0
+                ):
+                    self._fail_cycles = 0
+                    self._fail_spot = None
+                return 0.0, "IDLE", False
+
+            self._stall_timer_s += dt_s
+            if self._stall_timer_s >= self.stall_time_s - 1e-9:
+                self._stall_anchor = self._anchor_pos
+                self._step_timer_s = 0.0
+                self._hold_timer_s = 0.0
+                self._fail_release = False
+                self._output_saturated = False
+                self.extra_deg = min(self.max_extra_deg, self.step_deg)
+                self.state = "MAX_HOLD" if self.extra_deg >= self.max_extra_deg - 1e-9 else "RAMPING"
+            return self.extra_deg, self.state, False
+
+        # States RAMPING and MAX_HOLD: check confirmed breakaway first
+        anchor = self._stall_anchor if self._stall_anchor is not None else pos_xy_mm
+        dx = pos_xy_mm[0] - anchor[0]
+        dy = pos_xy_mm[1] - anchor[1]
+        disp_tot = math.hypot(dx, dy)
+        disp_fwd = (dx * dir_unit[0] + dy * dir_unit[1]) if dir_unit is not None else disp_tot
+        if disp_tot >= self.release_disp_mm or (disp_fwd >= 0.85 * self.release_disp_mm and speed >= 10.0):
+            self._fail_cycles = 0
+            self._fail_spot = None
+            self._fail_release = False
+            self._stall_anchor = None
+            self._output_saturated = False
+            self.state = "RELEASING"
+            return self.extra_deg, self.state, False
+
+        if self.state == "RAMPING":
+            if self._output_saturated or self.extra_deg >= self.max_extra_deg - 1e-9:
+                self.state = "MAX_HOLD"
+                self._hold_timer_s = 0.0
+            else:
+                self._step_timer_s += dt_s
+                while self._step_timer_s >= self.step_period_s - 1e-9:
+                    self._step_timer_s = max(0.0, self._step_timer_s - self.step_period_s)
+                    self.extra_deg = min(self.max_extra_deg, self.extra_deg + self.step_deg)
+                    if self.extra_deg >= self.max_extra_deg - 1e-9:
+                        self.state = "MAX_HOLD"
+                        self._hold_timer_s = 0.0
+                        break
+        elif self.state == "MAX_HOLD":
+            self._hold_timer_s += dt_s
+            if self._hold_timer_s >= self.max_hold_s - 1e-9:
+                limit_hit = True
+                if (
+                    self._fail_spot is not None
+                    and math.hypot(pos_xy_mm[0] - self._fail_spot[0], pos_xy_mm[1] - self._fail_spot[1]) <= 10.0
+                ):
+                    self._fail_cycles += 1
+                else:
+                    self._fail_cycles = 1
+                    self._fail_spot = pos_xy_mm
+                self._fail_release = True
+                self._stall_anchor = None
+                self.state = "RELEASING"
+
+        return self.extra_deg, self.state, limit_hit
+
+
 class DecoupledDualPID:
     """Dual-axis ball-on-plate controller supporting 3 live-selectable modes:
     - 'classic_pid': Option A PID + step backlash compensator.
@@ -207,6 +459,7 @@ class DecoupledDualPID:
         self._was_stalled = False
         self.backlash_roll = BacklashCompensator(cfg.backlash_roll_deg, cfg.backlash_hysteresis_deg, cfg.backlash_ramp_deg)
         self.backlash_pitch = BacklashCompensator(cfg.backlash_pitch_deg, cfg.backlash_hysteresis_deg, cfg.backlash_ramp_deg)
+        self.anti_stall = AntiStallController(cfg)
         self.sync_from_config()
         self.backlash_roll.reset(cfg.roll_trim_deg)
         self.backlash_pitch.reset(cfg.pitch_trim_deg)
@@ -221,6 +474,9 @@ class DecoupledDualPID:
         self._prev_path_velocity = (0.0, 0.0)
         self._coast_s = 0.0
 
+    def reset_anti_stall(self) -> None:
+        self.anti_stall.reset()
+
     def reset(self, reset_backlash: bool = True) -> None:
         self.pid_x.reset()
         self.pid_y.reset()
@@ -231,6 +487,7 @@ class DecoupledDualPID:
         self._reset_path_frame()
         self._still_time_s = 0.0
         self._was_stalled = False
+        self.anti_stall.reset()
         if reset_backlash:
             self.backlash_roll.reset(self.cfg.roll_trim_deg)
             self.backlash_pitch.reset(self.cfg.pitch_trim_deg)
@@ -255,6 +512,7 @@ class DecoupledDualPID:
         self.backlash_pitch.backlash_deg = max(0.0, float(self.cfg.backlash_pitch_deg))
         self.backlash_pitch.hysteresis_deg = max(0.0, float(self.cfg.backlash_hysteresis_deg))
         self.backlash_pitch.ramp_deg = max(0.0, eff_ramp) if use_smooth else 0.0
+        self.anti_stall.sync_from_config(self.cfg)
 
     def neutral_tilt(self) -> Tuple[float, float]:
         """Return software-leveled neutral (roll_trim_deg, pitch_trim_deg)."""
@@ -483,6 +741,8 @@ class DecoupledDualPID:
         remaining_path_mm: Optional[float] = None,
         straight_corridor: bool = False,
         has_path_los: bool = True,
+        goal_reached: bool = False,
+        anti_stall_active: bool = True,
     ) -> ControlOutput:
         ex = target_xy_mm[0] - pos_xy_mm[0]
         ey = target_xy_mm[1] - pos_xy_mm[1]
@@ -497,6 +757,14 @@ class DecoupledDualPID:
                 or remaining_path_mm > float(getattr(self.cfg, "goal_brake_zone_mm", 35.0))
             )
         )
+        tx, ty = 1.0, 0.0
+        has_tangent = False
+        if path_tangent is not None:
+            tn = math.hypot(path_tangent[0], path_tangent[1])
+            if tn > 1e-9:
+                tx, ty = path_tangent[0] / tn, path_tangent[1] / tn
+                has_tangent = True
+
         if use_pf:
             ux, uy, u_along, u_cross = self._update_cascade_path_frame(
                 ex, ey, vel_xy_mm_s[0], vel_xy_mm_s[1], dt_s, path_tangent, straight_corridor, pos_xy_mm  # type: ignore[arg-type]
@@ -506,9 +774,7 @@ class DecoupledDualPID:
         elif mode == "cascade_vel":
             self._reset_path_frame()
             ux, uy = self._update_cascade_vel(ex, ey, vel_xy_mm_s[0], vel_xy_mm_s[1], dt_s)
-            if path_tangent is not None:
-                tn = math.hypot(path_tangent[0], path_tangent[1])
-                tx, ty = (path_tangent[0] / tn, path_tangent[1] / tn) if tn > 1e-9 else (1.0, 0.0)
+            if has_tangent:
                 u_along = ux * tx + uy * ty
                 u_cross = ux * (-ty) + uy * tx
             else:
@@ -516,20 +782,62 @@ class DecoupledDualPID:
         else:
             ux = self.pid_x.update(ex, vel_xy_mm_s[0], dt_s)
             uy = self.pid_y.update(ey, vel_xy_mm_s[1], dt_s)
-            if path_tangent is not None:
-                tn = math.hypot(path_tangent[0], path_tangent[1])
-                tx, ty = (path_tangent[0] / tn, path_tangent[1] / tn) if tn > 1e-9 else (1.0, 0.0)
+            if has_tangent:
                 u_along = ux * tx + uy * ty
                 u_cross = ux * (-ty) + uy * tx
             else:
                 u_along, u_cross = 0.0, 0.0
 
+        # Progressive anti-stall tilt boost strictly along the commanded / path direction
+        lim = abs(self.cfg.tilt_max_deg)
+        coasting = use_pf and (self._coast_s > 0.0)
+        dir_unit: Optional[Tuple[float, float]] = None
+        if use_pf and has_tangent:
+            dir_unit = (tx, ty)
+        else:
+            u_norm = math.hypot(ux, uy)
+            e_norm = math.hypot(ex, ey)
+            if u_norm >= 0.25:
+                dir_unit = (ux / u_norm, uy / u_norm)
+            elif e_norm > 1e-6:
+                dir_unit = (ex / e_norm, ey / e_norm)
+
+        err_far_enough = use_pf or (math.hypot(ex, ey) > max(float(self.cfg.integral_deadband_mm), 2.0))
+        can_anti_stall = anti_stall_active and (not goal_reached) and (not coasting) and (dir_unit is not None) and err_far_enough
+        anti_stall_deg, anti_stall_state, stall_limit_hit = self.anti_stall.update(
+            pos_xy_mm,
+            vel_xy_mm_s,
+            dt_s,
+            active=can_anti_stall,
+            goal_reached=goal_reached,
+            dir_unit=dir_unit,
+        )
+        if anti_stall_deg > 1e-9 and dir_unit is not None:
+            if use_pf:
+                u_along = min(lim, u_along + anti_stall_deg)
+                nx, ny = -ty, tx
+                ux = max(-lim, min(lim, u_along * tx + u_cross * nx))
+                uy = max(-lim, min(lim, u_along * ty + u_cross * ny))
+            else:
+                ux = max(-lim, min(lim, ux + anti_stall_deg * dir_unit[0]))
+                uy = max(-lim, min(lim, uy + anti_stall_deg * dir_unit[1]))
+                if has_tangent:
+                    u_along = ux * tx + uy * ty
+                    u_cross = ux * (-ty) + uy * tx
+
         roll_deg, pitch_deg = axes_to_tilt(ux, uy, self.cfg.invert_x, self.cfg.invert_y, self.cfg.swap_xy)
         roll_deg = self.backlash_roll.apply(roll_deg + self.cfg.roll_trim_deg)
         pitch_deg = self.backlash_pitch.apply(pitch_deg + self.cfg.pitch_trim_deg)
-        lim = abs(self.cfg.tilt_max_deg)
-        roll_deg = max(-lim, min(lim, roll_deg))
-        pitch_deg = max(-lim, min(lim, pitch_deg))
+        if anti_stall_deg > 1e-9:
+            eff_cap = min(lim, self.anti_stall.total_cap_deg)
+            hit_cap = (abs(roll_deg) >= eff_cap - 1e-3) or (abs(pitch_deg) >= eff_cap - 1e-3)
+            self.anti_stall.set_output_saturated(hit_cap)
+            roll_deg = max(-eff_cap, min(eff_cap, roll_deg))
+            pitch_deg = max(-eff_cap, min(eff_cap, pitch_deg))
+        else:
+            self.anti_stall.set_output_saturated(False)
+            roll_deg = max(-lim, min(lim, roll_deg))
+            pitch_deg = max(-lim, min(lim, pitch_deg))
 
         return ControlOutput(
             roll_deg=roll_deg,
@@ -541,6 +849,9 @@ class DecoupledDualPID:
             u_along_deg=u_along,
             u_cross_deg=u_cross,
             stall_boost=use_pf and self.stall_boost,
+            anti_stall_deg=anti_stall_deg,
+            anti_stall_state=anti_stall_state,
+            stall_limit_hit=stall_limit_hit,
         )
 
 

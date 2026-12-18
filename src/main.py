@@ -218,6 +218,8 @@ def main() -> None:
     last_failsafe = 0
     last_geofence_tripped = False
     last_dyn_h_status = "STATIC"
+    last_anti_stall_deg = 0.0
+    last_anti_stall_state = "IDLE"
     offpath_since_t: Optional[float] = None
     last_auto_replan_t = 0.0
     last_replan_pos: Optional[Tuple[float, float]] = None
@@ -244,6 +246,7 @@ def main() -> None:
     dyn_h_var = tk.BooleanVar(value=cfg.board.dynamic_homography)
     carrot_var = tk.BooleanVar(value=cfg.planner.use_carrot)
     path_frame_var = tk.BooleanVar(value=cfg.control.path_frame_control)
+    anti_stall_var = tk.BooleanVar(value=cfg.control.anti_stall_enabled)
     edt_var = tk.BooleanVar(value=False)
     gf_var = tk.BooleanVar(value=geofence_mm > 0.0)
 
@@ -267,6 +270,7 @@ def main() -> None:
             pending_plan = None
         wp_mgr.set_waypoints([])
         carrot.set_path([])
+        pid.reset_anti_stall()
         ui_dirty = True
 
     def _on_calib_vision_changed() -> None:
@@ -434,6 +438,13 @@ def main() -> None:
         else:
             wp_txt = f"{wp_mgr.idx}/{max(0, len(wp_mgr.waypoints) - 1)}" if wp_mgr.waypoints else "--"
         telemetry.set("Waypoint", wp_txt)
+        if not cfg.control.anti_stall_enabled:
+            as_txt = "OFF"
+        elif last_anti_stall_deg > 1e-3 or last_anti_stall_state != "IDLE":
+            as_txt = f"+{last_anti_stall_deg:.2f}° [{last_anti_stall_state}]"
+        else:
+            as_txt = "IDLE"
+        telemetry.set("Anti-Stall", as_txt)
         telemetry.set("Dynamic H", last_dyn_h_status)
         telemetry.set("Solver Mode", mode_tag)
 
@@ -451,6 +462,7 @@ def main() -> None:
         plan = None
         plan_in_progress = False
         last_replan_pos = None
+        pid.reset_anti_stall()
         with plan_lock:
             pending_plan = None
         if is_open_plate and last_ball_found:
@@ -494,6 +506,7 @@ def main() -> None:
             "Ball (x, y)",
             "Velocity",
             "Waypoint",
+            "Anti-Stall",
             "Dynamic H",
             "Solver Mode",
         ],
@@ -603,6 +616,7 @@ def main() -> None:
         plan_gen += 1
         plan = None
         plan_in_progress = False
+        pid.reset_anti_stall()
         with plan_lock:
             pending_plan = None
         mark_dirty()
@@ -697,9 +711,29 @@ def main() -> None:
             f"cross_db={cfg.control.cross_deadband_mm:.1f} mm, brake_zone={cfg.control.goal_brake_zone_mm:.0f} mm)."
         )
 
+    def toggle_anti_stall() -> None:
+        cfg.control.anti_stall_enabled = bool(anti_stall_var.get())
+        pid.sync_from_config()
+        pid.reset_anti_stall()
+        mark_dirty()
+        _solver_toast(
+            f"ANTI-STALL ON (+{cfg.control.anti_stall_step_deg:.2f}°/{cfg.control.anti_stall_step_period_s:.1f}s, max +{cfg.control.anti_stall_max_extra_deg:.1f}°)"
+            if cfg.control.anti_stall_enabled
+            else "ANTI-STALL OFF",
+            "accent",
+            2.5,
+        )
+        print(
+            f"[INFO] Anti-stall progressive ramp -> {cfg.control.anti_stall_enabled} "
+            f"(time={cfg.control.anti_stall_time_s:.1f} s, step=+{cfg.control.anti_stall_step_deg:.2f} deg / "
+            f"{cfg.control.anti_stall_step_period_s:.2f} s, max_extra={cfg.control.anti_stall_max_extra_deg:.2f} deg, "
+            f"cap={cfg.control.anti_stall_total_cap_deg:.2f} deg)."
+        )
+
     make_checkbutton(ctrl_card.body, "Dynamic H(t) per-frame tracking", dyn_h_var, toggle_dyn_h).pack(fill=tk.X)
     make_checkbutton(ctrl_card.body, "Carrot Pure Pursuit (dense A*)", carrot_var, toggle_carrot).pack(fill=tk.X)
     make_checkbutton(ctrl_card.body, "Path-Frame Control (v_min + quiet cross)", path_frame_var, toggle_path_frame).pack(fill=tk.X)
+    make_checkbutton(ctrl_card.body, "Anti-Stall Progressive Ramp", anti_stall_var, toggle_anti_stall).pack(fill=tk.X)
     make_checkbutton(ctrl_card.body, "Open-Plate Mode (M3, ignore walls)", open_plate_var, toggle_open_plate).pack(fill=tk.X)
     make_checkbutton(ctrl_card.body, "Show EDT Clearance Heatmap (e)", edt_var, mark_dirty).pack(fill=tk.X)
     make_checkbutton(ctrl_card.body, "Enable Border Geofence (g)", gf_var, toggle_geofence).pack(fill=tk.X)
@@ -947,6 +981,7 @@ def main() -> None:
         nonlocal last_frame_seq, ui_dirty, last_ball_found, prev_ball_found, last_fx, last_fy, last_vx, last_vy
         nonlocal last_roll_cmd, last_pitch_cmd, last_cap_ms, last_proc_ms, last_ack_rtt_ms, last_fps
         nonlocal last_failsafe, last_geofence_tripped, last_dyn_h_status
+        nonlocal last_anti_stall_deg, last_anti_stall_state
         nonlocal offpath_since_t, last_auto_replan_t, last_replan_pos, last_tracked_wp_idx
         nonlocal last_hud_render_t, last_calib_render_t, pending_ack_rtt_ms, in_flight_seq, last_uart_send_t
 
@@ -1151,6 +1186,7 @@ def main() -> None:
                 offpath_since_t = None
                 plan_gen += 1
                 replan_event = 1
+                pid.reset_anti_stall()
                 if seg_dist > 25.0:
                     pid.reset(reset_backlash=False)
                 _launch_astar_async(plan_gen, maze_map, (fx, fy), goal_mm, rect.copy())
@@ -1165,6 +1201,8 @@ def main() -> None:
         roll_cmd, pitch_cmd = pid.neutral_tilt()
         u_along_deg, u_cross_deg = 0.0, 0.0
         stall_boost = False
+        anti_stall_deg = 0.0
+        anti_stall_state = "IDLE"
         active_wp = carrot.active_target if use_carrot_now else wp_mgr.active_waypoint
         lost_ms = (t4 - last_ball_seen_t) * 1000.0
         active_margin = geofence_mm if gf_var.get() else 0.0
@@ -1213,10 +1251,20 @@ def main() -> None:
                     remaining_path_mm=rem_mm,
                     straight_corridor=straight_ok,
                     has_path_los=los_ok,
+                    goal_reached=now_goal_reached,
+                    anti_stall_active=bool(pwm_active and control_active),
                 )
                 roll_cmd, pitch_cmd = out.roll_deg, out.pitch_deg
                 u_along_deg, u_cross_deg = out.u_along_deg, out.u_cross_deg
                 stall_boost = out.stall_boost
+                anti_stall_deg = out.anti_stall_deg
+                anti_stall_state = out.anti_stall_state
+                if out.stall_limit_hit:
+                    _solver_toast("ANTI-STALL MAX — check obstacle", "amber", 3.5)
+                    print(
+                        f"[WARN] Anti-stall reached max hold limit at ({fx:.1f}, {fy:.1f}) mm "
+                        f"— releasing extra tilt safely."
+                    )
         elif (not det.found) and control_active:
             # Hold last braking/tilt command across brief (<failsafe_timeout_ms) blur dropouts
             roll_cmd, pitch_cmd = last_roll_cmd, last_pitch_cmd
@@ -1321,6 +1369,8 @@ def main() -> None:
                 "u_along": round(u_along_deg, 3),
                 "u_cross": round(u_cross_deg, 3),
                 "stall_boost": int(stall_boost and pwm_active and control_active),
+                "anti_stall_deg": round(anti_stall_deg, 3) if (pwm_active and control_active) else 0.0,
+                "anti_stall_state": anti_stall_state if (pwm_active and control_active) else "IDLE",
             }
         )
 
@@ -1336,6 +1386,8 @@ def main() -> None:
         last_ack_rtt_ms = ack_rtt_ms
         last_failsafe = failsafe
         last_geofence_tripped = geofence_tripped
+        last_anti_stall_deg = anti_stall_deg if (pwm_active and control_active) else 0.0
+        last_anti_stall_state = anti_stall_state if (pwm_active and control_active) else "IDLE"
 
         if was_ui_dirty or (t6 - last_hud_render_t) >= HUD_MIN_INTERVAL_S:
             last_hud_render_t = t6

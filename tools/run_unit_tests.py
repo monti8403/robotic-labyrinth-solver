@@ -1133,6 +1133,97 @@ def test_phone_config_and_camera_compat() -> None:
     print("[PASS] CameraConfig, phone_config.json, >140 mm/s soft brake & ball-shadow filter verified")
 
 
+def test_anti_stall_progressive_ramp() -> None:
+    """Verify AntiStallController state machine, safety caps, noise immunity, release, and CSV schema."""
+    assert "anti_stall_deg" in CSV_COLUMNS and "anti_stall_state" in CSV_COLUMNS
+    assert SystemConfig().control.anti_stall_enabled is False
+    assert SystemConfig.load(ROOT / "config" / "phone_config.json").control.anti_stall_enabled is True
+    assert SystemConfig.load(ROOT / "config" / "system_config.json").control.anti_stall_enabled is True
+
+    cfg = SystemConfig.load(ROOT / "config" / "phone_config.json").control
+    pid = DecoupledDualPID(cfg)
+    dt = 1.0 / 60.0
+
+    # 1) Disabled when goal_reached=True or anti_stall_active=False
+    for _ in range(240):
+        o = pid.update((132.0, 50.0), (100.0, 50.0), (0.0, 0.0), dt, (1.0, 0.0), 100.0, False, True, goal_reached=True)
+        assert o.anti_stall_deg == 0.0 and o.anti_stall_state == "IDLE"
+    for _ in range(240):
+        o = pid.update((132.0, 50.0), (100.0, 50.0), (0.0, 0.0), dt, (1.0, 0.0), 100.0, False, True, anti_stall_active=False)
+        assert o.anti_stall_deg == 0.0 and o.anti_stall_state == "IDLE"
+
+    # 2) Noise immunity (<=0.4 mm jitter + isolated 6 mm/s spike) -> activates cleanly at 2.5 s
+    pid.reset()
+    out = None
+    for k in range(149):  # 148*dt = 2.467 s < 2.5 s (anchor set on frame 0)
+        jx = 0.25 * math.sin(k * 0.7)
+        jy = 0.15 * math.cos(k * 0.5)
+        vx = 6.0 if k == 80 else 0.5
+        out = pid.update((132.0, 50.0), (100.0 + jx, 50.0 + jy), (vx, 0.0), dt, (1.0, 0.0), 100.0, False, True)
+        assert out.anti_stall_state == "IDLE" and out.anti_stall_deg == 0.0, (k, out)
+
+    # Next few frames cross 2.5 s -> RAMPING with +0.25 deg first step
+    for _ in range(3):
+        out = pid.update((132.0, 50.0), (100.0, 50.0), (0.0, 0.0), dt, (1.0, 0.0), 100.0, False, True)
+    assert out is not None and out.anti_stall_state == "RAMPING", out
+    assert math.isclose(out.anti_stall_deg, 0.25, abs_tol=1e-6), out.anti_stall_deg
+
+    # 3) Micro-creep (2.5 mm < 4.0 mm) must NOT release; steps progress while respecting total_cap=5.5 deg
+    max_abs_cmd = 0.0
+    reached_max_hold = False
+    for _ in range(300):  # +5.0 s stalled with 2.5 mm micro-creep
+        out = pid.update((132.0, 50.0), (102.5, 50.0), (1.0, 0.0), dt, (1.0, 0.0), 100.0, False, True)
+        max_abs_cmd = max(max_abs_cmd, abs(out.roll_deg), abs(out.pitch_deg))
+        assert abs(out.roll_deg) <= cfg.anti_stall_total_cap_deg + 1e-6
+        assert abs(out.pitch_deg) <= cfg.anti_stall_total_cap_deg + 1e-6
+        assert out.anti_stall_deg <= cfg.anti_stall_max_extra_deg + 1e-6
+        if out.anti_stall_state == "MAX_HOLD":
+            reached_max_hold = True
+            break
+    assert reached_max_hold, f"Expected MAX_HOLD on prolonged stall, got {out}"
+    assert out.u_along_deg > 3.5, f"Expected anti-stall to push u_along past 3.15 deg integral cap, got {out.u_along_deg}"
+    assert max_abs_cmd <= cfg.anti_stall_total_cap_deg + 1e-6
+
+    # 4) Confirmed breakaway (disp >= 4.0 mm) -> gradual RELEASING (slow vs fast) -> COOLDOWN -> IDLE
+    extra_before = out.anti_stall_deg
+    out_rel = pid.update((132.0, 50.0), (104.5, 50.0), (25.0, 0.0), dt, (1.0, 0.0), 100.0, False, True)
+    assert out_rel.anti_stall_state == "RELEASING" and math.isclose(out_rel.anti_stall_deg, extra_before, abs_tol=1e-6)
+    # Slow decay (3 deg/s -> 0.05 deg per 1/60s)
+    out_slow = pid.update((132.0, 50.0), (105.0, 50.0), (25.0, 0.0), dt, (1.0, 0.0), 100.0, False, True)
+    assert math.isclose(extra_before - out_slow.anti_stall_deg, 3.0 * dt, abs_tol=1e-5)
+    # Fast decay (v=70 mm/s >= 50 mm/s -> 10 deg/s)
+    prev_e = out_slow.anti_stall_deg
+    out_fast = pid.update((132.0, 50.0), (106.5, 50.0), (70.0, 0.0), dt, (1.0, 0.0), 100.0, False, True)
+    assert math.isclose(prev_e - out_fast.anti_stall_deg, 10.0 * dt, abs_tol=1e-5)
+    # Drain to COOLDOWN then IDLE
+    seen_cooldown = False
+    for i in range(180):
+        o = pid.update((132.0, 50.0), (110.0 + 0.1 * i, 50.0), (70.0, 0.0), dt, (1.0, 0.0), 100.0, False, True)
+        if o.anti_stall_state == "COOLDOWN":
+            seen_cooldown = True
+            assert o.anti_stall_deg == 0.0
+    assert seen_cooldown and o.anti_stall_state == "IDLE"
+
+    # 5) MAX_HOLD safety timeout -> stall_limit_hit -> after 2 failed cycles at same spot -> LIMIT_STOP
+    pid.reset()
+    limit_hits = 0
+    seen_limit_stop = False
+    for _ in range(1800):  # 30 s stationary at same physical spot
+        o = pid.update((132.0, 50.0), (100.0, 50.0), (0.0, 0.0), dt, (1.0, 0.0), 100.0, False, True)
+        if o.stall_limit_hit:
+            limit_hits += 1
+        if o.anti_stall_state == "LIMIT_STOP":
+            seen_limit_stop = True
+            assert o.anti_stall_deg == 0.0
+            break
+    assert limit_hits == cfg.anti_stall_max_cycles and seen_limit_stop, (limit_hits, seen_limit_stop, o)
+
+    # Moving > 10 mm clears LIMIT_STOP
+    o_clear = pid.update((132.0, 50.0), (112.0, 50.0), (15.0, 0.0), dt, (1.0, 0.0), 100.0, False, True)
+    assert o_clear.anti_stall_state == "IDLE"
+    print("[PASS] Anti-stall progressive ramp (noise immunity, caps, adaptive release, max-hold safety) verified")
+
+
 if __name__ == "__main__":
     test_closed_form_ik()
     test_synthetic_vision_and_planner()
@@ -1158,4 +1249,5 @@ if __name__ == "__main__":
     test_path_rebound()
     test_goal_recovery()
     test_phone_config_and_camera_compat()
+    test_anti_stall_progressive_ramp()
     print("\nALL UNIT TESTS PASSED.")

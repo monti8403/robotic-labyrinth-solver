@@ -74,6 +74,8 @@ CSV_COLUMNS = [
     "u_along",
     "u_cross",
     "stall_boost",
+    "anti_stall_deg",
+    "anti_stall_state",
 ]
 
 

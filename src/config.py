@@ -144,6 +144,21 @@ class ControlConfig:
     rolling_ff_deg: float = 0.0
     cross_deadband_mm: float = 4.0
     goal_brake_zone_mm: float = 35.0
+    anti_stall_enabled: bool = False
+    anti_stall_move_thresh_mm: float = 1.5
+    anti_stall_release_disp_mm: float = 4.0
+    anti_stall_time_s: float = 2.5
+    anti_stall_step_deg: float = 0.25
+    anti_stall_step_period_s: float = 0.5
+    anti_stall_max_extra_deg: float = 2.0
+    anti_stall_total_cap_deg: float = 5.5
+    anti_stall_max_hold_s: float = 3.0
+    anti_stall_release_rate_deg_s: float = 3.0
+    anti_stall_fast_release_speed_mm_s: float = 50.0
+    anti_stall_fast_release_rate_deg_s: float = 10.0
+    anti_stall_cooldown_s: float = 1.0
+    anti_stall_max_fail_cooldown_s: float = 5.0
+    anti_stall_max_cycles: int = 2
     geofence_margin_mm: float = 25.0
     failsafe_timeout_ms: float = 500.0
 
