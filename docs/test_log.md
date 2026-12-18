@@ -418,3 +418,25 @@ Bench validation is pending. Verification used simulation, archived captures and
   1. **`DirectionField.aim()` (`src/planner.py:265–304`) aborts on wall touch:** when the ball touches a wall-inflated cell (`190811` at `(174.3, 44.6) mm`, `192721` at `(23.7, 24.7) mm` — literally `12 mm` from the Start `+` marker), `_nearest_free_cell(..., max_radius=3)` finds a free cell `cell`, **but line 293 still tests `self.visible(pos, points[i])` from the occupied `pos` itself**, so every candidate fails and `aim()` returns `None`. `RelativeController.step()` then immediately cancels the run with `"No route"`.
   2. **`RelativeController.begin()` (`src/relative.py:31–34`) rejects near-wall placements/clicks:** requires exact `free(start)` and `free(goal)` without snapping to the nearest free cell, producing `"Place ball in free space and select a reachable start and goal"` during subsequent attempts in `190811` (visible in the recording at `t = 255 s`).
   3. **What worked well:** the `25 s` auto-level handover in `63fb832` fired cleanly at `24.99 s`; in `190811`, `To start` (`1.40 s`) + `To goal` (`3.13 s`) moved briskly with only `0.9%` stalled time (`< 5 mm/s`).
+
+### Relative mode bench runs on Enrico's PC (`COM3`, iPhone `1440x1080@60`, `adaptive_c = 15`, code `812fe7d`)
+
+Session CSV `closedloop_enrico_20261218_203205.csv` (45 MB, kept locally in `logs/`, not in git). One session, goal at `(158, 18) mm`, level estimated again before every run. **9 of 10 valid runs reached the goal: 4/5 at 60 mm/s, 5/5 at 100 mm/s.**
+
+| Run | Start `t_s` | Speed | Outcome | Drive (s) | Path (m) | Median / peak speed (mm/s) | Command at 6 deg limit |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | 667 | 60 | Goal reached | 26.7 | 3.4 | 112 / 382 | 20% |
+| 2 | 886 | 100 | Goal reached | 27.1 | 4.6 | 155 / 401 | 37% |
+| 3 | 1094 | 60 | Goal reached | 56.8 | 5.2 | 82 / 417 | 14% |
+| 4 | 1240 | 100 | Goal reached | 46.6 | 6.6 | 126 / 450 | 31% |
+| 5 | 1358 | 60 | Goal reached | 21.3 | 2.8 | 127 / 366 | 24% |
+| 6 | 1578 | 60 | Goal reached | 42.4 | 6.3 | 127 / 458 | 25% |
+| 7 | 1685 | 100 | Goal reached | 25.6 | 3.7 | 136 / 377 | 31% |
+| 8 | 1833 | 60 | No route | 12.0 | 1.6 | 123 / 336 | 25% |
+| 9 | 2134 | 100 | Goal reached | 18.9 | 2.6 | 126 / 361 | 32% |
+| 10 | 2213 | 100 | Goal reached | 17.8 | 3.0 | 157 / 425 | 29% |
+
+- **Not counted:** two runs ended in Failsafe because the program itself froze: 7.4 s at `t_s` 767 (the window was being moved) and 0.67 s at `t_s` 2044 (cause not confirmed). Do not move the window while driving.
+- **Run 8:** a dark speck about 1 mm wide at `(99, 147) mm` was segmented as a wall. Reproduced offline on an earlier photo: the speck disappears at `adaptive_c` 16 and 17 with the walls intact; from 18 one wall on the right starts to lose pixels.
+- **Frame rate:** one lost corner marker forces a full-frame search on every frame (23 to 30 FPS). With `LOCKED (4/4)` the same PC runs at 60 FPS.
+- **Limits:** ball placement was not the same in every run and drive times overlap, so 60 and 100 mm/s cannot be ranked. The shim test was not run.
