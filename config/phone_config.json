@@ -81,7 +81,10 @@
     "goal_xy_mm": [
       196.0,
       196.0
-    ]
+    ],
+    "orthogonal_path": true,
+    "turn_penalty_cells": 2.5,
+    "corner_switch_mm": 12.0
   },
   "control": {
     "kp": 0.015,
@@ -108,7 +111,9 @@
     "cross_deadband_mm": 4.0,
     "goal_brake_zone_mm": 45.0,
     "geofence_margin_mm": 18.0,
-    "failsafe_timeout_ms": 500.0
+    "failsafe_timeout_ms": 500.0,
+    "stall_ramp_deg_s": 0.8,
+    "stall_max_extra_deg": 2.0
   },
   "actuator": {
     "backend": "enrico",

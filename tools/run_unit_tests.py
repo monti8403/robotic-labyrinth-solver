@@ -1133,6 +1133,66 @@ def test_phone_config_and_camera_compat() -> None:
     print("[PASS] CameraConfig, phone_config.json, >140 mm/s soft brake & ball-shadow filter verified")
 
 
+def test_orthogonal_path_and_stall_ramp() -> None:
+    """Verify 4-connected orthogonal A*, corner-clamped CarrotTracker, and progressive stall ramp."""
+    # 1) Orthogonal A* produces strictly H/V axis-aligned segments on a 100x100 L/S maze
+    grid = np.zeros((100, 100), dtype=np.uint8)
+    grid[:60, 48:52] = 1
+    grid[40:, 72:76] = 1
+    edt_px = cv2.distanceTransform((grid == 0).astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    edt_mm = edt_px * (220.0 / 100.0)
+    res = plan_centerline_astar(
+        grid,
+        edt_mm,
+        start_mm=(25.0, 25.0),
+        goal_mm=(195.0, 195.0),
+        board_mm=220.0,
+        edt_weight=3.0,
+        orthogonal=True,
+        turn_penalty_cells=2.5,
+    )
+    assert res.success and len(res.waypoints_mm) >= 3
+    for (x0, y0), (x1, y1) in zip(res.waypoints_mm[:-1], res.waypoints_mm[1:]):
+        assert abs(x1 - x0) < 1e-6 or abs(y1 - y0) < 1e-6, f"Non-orthogonal segment: {(x0, y0)} -> {(x1, y1)}"
+    for r, c in res.path_cells:
+        assert grid[r, c] == 0
+
+    # 2) Corner-clamped CarrotTracker locks target & tangent at 90-deg corner until within 12 mm
+    ct = CarrotTracker(lookahead_mm=32.0, acceptance_radius_mm=14.0, clamp_corners=True, corner_switch_mm=12.0)
+    l_path = [(float(x), 50.0) for x in range(10, 121, 2)] + [(120.0, float(y)) for y in range(52, 151, 2)]
+    ct.set_path(l_path)
+    tgt_far = ct.update(100.0, 50.0)  # 20 mm before corner (120, 50)
+    assert tgt_far is not None and abs(tgt_far[0] - 120.0) < 1e-6 and abs(tgt_far[1] - 50.0) < 1e-6, tgt_far
+    t_far = ct.tangent_at(ct.progress_s)
+    assert t_far is not None and abs(t_far[0] - 1.0) < 1e-6 and abs(t_far[1]) < 1e-6, t_far
+    assert ct.is_straight_ahead() is False  # within 22 mm of corner -> corner brake active
+
+    tgt_turn = ct.update(112.0, 50.0)  # 8 mm (<= 12 mm) from corner -> switches onto Y leg
+    assert tgt_turn is not None and abs(tgt_turn[0] - 120.0) < 1e-6 and tgt_turn[1] > 60.0, tgt_turn
+    t_turn = ct.tangent_at(ct.progress_s)
+    assert t_turn is not None and abs(t_turn[0]) < 1e-6 and abs(t_turn[1] - 1.0) < 1e-6, t_turn
+
+    # 3) Progressive stall breakaway ramp climbs past 3.16 deg after >=1.5 s and drops instantaneously on motion
+    cfg = SystemConfig().control
+    cfg.controller_mode = "cascade_vel"
+    cfg.path_frame_control = True
+    cfg.kp, cfg.ki, cfg.kd = 0.015, 0.006, 0.012
+    cfg.integral_limit = 480.0
+    cfg.cascade_v_max_mm_s = 42.0
+    cfg.rolling_ff_deg = 0.4
+    cfg.stall_ramp_deg_s = 0.8
+    cfg.stall_max_extra_deg = 2.0
+    pid = DecoupledDualPID(cfg)
+    for _ in range(90):  # 4.5 s standstill at dt=0.05
+        out = pid.update((132.0, 50.0), (100.0, 50.0), (0.0, 0.0), 0.05, (1.0, 0.0), 100.0, True)
+    assert out.u_along_deg > 4.5, f"Expected progressive stall ramp >4.5 deg, got {out.u_along_deg}"
+    assert pid._stall_extra_deg > 1.5
+    pid.update((132.0, 50.0), (100.0, 50.0), (15.0, 0.0), 0.05, (1.0, 0.0), 100.0, True)
+    assert pid._stall_extra_deg == 0.0, f"Expected instant stall extra release, got {pid._stall_extra_deg}"
+    assert "orthogonal_path" in CSV_COLUMNS
+    print("[PASS] Orthogonal 90-deg A*, corner-clamped CarrotTracker & progressive stall ramp verified")
+
+
 if __name__ == "__main__":
     test_closed_form_ik()
     test_synthetic_vision_and_planner()
@@ -1158,4 +1218,5 @@ if __name__ == "__main__":
     test_path_rebound()
     test_goal_recovery()
     test_phone_config_and_camera_compat()
+    test_orthogonal_path_and_stall_ramp()
     print("\nALL UNIT TESTS PASSED.")

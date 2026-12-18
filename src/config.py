@@ -117,6 +117,9 @@ class PlannerConfig:
     use_carrot: bool = True
     lookahead_mm: float = 32.0
     goal_xy_mm: List[float] = field(default_factory=lambda: [180.0, 180.0])
+    orthogonal_path: bool = False
+    turn_penalty_cells: float = 2.5
+    corner_switch_mm: float = 12.0
 
 
 @dataclass
@@ -146,6 +149,8 @@ class ControlConfig:
     goal_brake_zone_mm: float = 35.0
     geofence_margin_mm: float = 25.0
     failsafe_timeout_ms: float = 500.0
+    stall_ramp_deg_s: float = 0.0
+    stall_max_extra_deg: float = 2.0
 
 
 @dataclass

@@ -218,6 +218,8 @@ class DecoupledDualPID:
         self._prev_ev_cross = 0.0
         self._path_still_s = 0.0
         self._stall_pos: Optional[Tuple[float, float]] = None
+        self._stall_extra_deg = 0.0
+        self._stall_extra_anchor: Optional[Tuple[float, float]] = None
         self._prev_path_velocity = (0.0, 0.0)
         self._coast_s = 0.0
 
@@ -358,6 +360,8 @@ class DecoupledDualPID:
     def interrupt_standstill(self) -> None:
         """A missing measurement interrupts the boost timer without discarding the integral."""
         self._path_still_s = 0.0
+        self._stall_extra_deg = 0.0
+        self._stall_extra_anchor = None
 
     @property
     def stall_boost(self) -> bool:
@@ -402,10 +406,16 @@ class DecoupledDualPID:
         db = max(0.0, float(self.cfg.integral_deadband_mm))
 
         # 1) Always-on standstill detector & 1-step integral release on breakaway
+        stall_ramp = max(0.0, float(getattr(self.cfg, "stall_ramp_deg_s", 0.0)))
+        stall_max_extra = max(0.0, float(getattr(self.cfg, "stall_max_extra_deg", 2.0)))
         if 0.0 < dt_s <= 0.25 and math.hypot(vx, vy) < 5.0:
             self._path_still_s += dt_s
             if self.stall_boost:
                 self._stall_pos = pos_xy_mm
+            if stall_ramp > 0.0 and self._path_still_s >= 1.5:
+                if self._stall_extra_anchor is None:
+                    self._stall_extra_anchor = pos_xy_mm
+                self._stall_extra_deg = min(stall_max_extra, self._stall_extra_deg + stall_ramp * dt_s)
         else:
             self.interrupt_standstill()
         if self._stall_pos is not None and v_along > 20.0:
@@ -413,6 +423,15 @@ class DecoupledDualPID:
             if dx * tx + dy * ty >= 4.0:
                 self._vel_int_along = 0.0
                 self._stall_pos = None
+        if self._stall_extra_deg > 0.0:
+            disp_extra = (
+                ((pos_xy_mm[0] - self._stall_extra_anchor[0]) * tx + (pos_xy_mm[1] - self._stall_extra_anchor[1]) * ty)
+                if self._stall_extra_anchor is not None
+                else 0.0
+            )
+            if v_along > 12.0 or disp_extra >= 2.5:
+                self._stall_extra_deg = 0.0
+                self._stall_extra_anchor = None
 
         # Compare both samples on the same tangent so a corner alone cannot trigger a rebound.
         prev_along = self._prev_path_velocity[0] * tx + self._prev_path_velocity[1] * ty
@@ -420,6 +439,8 @@ class DecoupledDualPID:
         self._coast_s = max(0.0, self._coast_s - max(0.0, dt_s))
         if 0.0 < dt_s <= 0.10 and prev_along < 0.0 < v_along and v_along - prev_along >= 40.0:
             self._coast_s = 0.18
+            self._stall_extra_deg = 0.0
+            self._stall_extra_anchor = None
 
         # 2) Keep steering during the coast. The separate 2D goal controller can still brake.
         eff_rolling_ff = rolling_ff if straight_corridor else 0.0
@@ -444,7 +465,10 @@ class DecoupledDualPID:
             lo_lim = -min(1.5, 0.015 * (v_along - 140.0)) if v_along > 140.0 else 0.0
             if lo_lim <= u_unsat <= lim or (u_unsat > lim and ev_along < 0.0) or (u_unsat < lo_lim and ev_along > 0.0):
                 self._vel_int_along = proposed
-            u_along = max(lo_lim, min(lim, eff_rolling_ff + k_vel * ev_along + k_ivel * self._vel_int_along))
+            u_along = max(
+                lo_lim,
+                min(lim, eff_rolling_ff + k_vel * ev_along + k_ivel * self._vel_int_along + self._stall_extra_deg),
+            )
 
         # 3) Cross-path control: quiet inside ±cross_deadband_mm on straight corridors, full 2-D at corners
         if straight_corridor:
@@ -592,13 +616,18 @@ class CarrotTracker:
         acceptance_radius_mm: float = 14.0,
         back_window_mm: float = 15.0,
         fwd_window_mm: float = 55.0,
+        clamp_corners: bool = False,
+        corner_switch_mm: float = 12.0,
     ) -> None:
         self.lookahead_mm = max(2.0, float(lookahead_mm))
         self.acceptance_radius_mm = max(1.0, float(acceptance_radius_mm))
         self.back_window_mm = max(0.0, float(back_window_mm))
         self.fwd_window_mm = max(5.0, float(fwd_window_mm))
+        self.clamp_corners = bool(clamp_corners)
+        self.corner_switch_mm = max(2.0, float(corner_switch_mm))
         self.path_mm: List[Tuple[float, float]] = []
         self.cum_s: List[float] = []
+        self._corner_s: List[float] = []
         self.total_length_mm: float = 0.0
         self.progress_s: float = 0.0
         self.cross_track_err_mm: float = 0.0
@@ -610,6 +639,7 @@ class CarrotTracker:
     def set_path(self, path_mm: List[Tuple[float, float]]) -> None:
         self.path_mm = list(path_mm)
         self.cum_s = []
+        self._corner_s = []
         self.total_length_mm = 0.0
         self.progress_s = 0.0
         self.cross_track_err_mm = 0.0
@@ -625,7 +655,23 @@ class CarrotTracker:
             dy = self.path_mm[i][1] - self.path_mm[i - 1][1]
             self.cum_s.append(self.cum_s[-1] + math.hypot(dx, dy))
         self.total_length_mm = self.cum_s[-1]
+        for i in range(1, len(self.path_mm) - 1):
+            dx1 = self.path_mm[i][0] - self.path_mm[i - 1][0]
+            dy1 = self.path_mm[i][1] - self.path_mm[i - 1][1]
+            dx2 = self.path_mm[i + 1][0] - self.path_mm[i][0]
+            dy2 = self.path_mm[i + 1][1] - self.path_mm[i][1]
+            n1, n2 = math.hypot(dx1, dy1), math.hypot(dx2, dy2)
+            if n1 > 1e-6 and n2 > 1e-6:
+                dot = (dx1 * dx2 + dy1 * dy2) / (n1 * n2)
+                if dot < 0.70:
+                    self._corner_s.append(self.cum_s[i])
         self._active_target = self._sample_at_s(min(self.total_length_mm, self.lookahead_mm))
+
+    def _next_clamped_corner_s(self, s_now: float) -> Optional[float]:
+        for c_s in self._corner_s:
+            if c_s > s_now + self.corner_switch_mm:
+                return c_s
+        return None
 
     def resync_full_path(self) -> None:
         """Allow next update() to project globally onto the full polyline (e.g. live mode switch)."""
@@ -649,6 +695,21 @@ class CarrotTracker:
         """Unit tangent of the dense path averaged over the next ~window_mm from s_mm."""
         if len(self.path_mm) < 2 or self.total_length_mm <= 1e-6:
             return None
+        if self.clamp_corners:
+            s_now = max(0.0, min(self.total_length_mm, float(s_mm)))
+            c_next = self._next_clamped_corner_s(s_now)
+            seg_end = c_next if c_next is not None else self.total_length_mm
+            seg_start = 0.0
+            for c_s in self._corner_s:
+                if c_s <= s_now + self.corner_switch_mm and c_s < seg_end - 1e-3:
+                    seg_start = c_s
+            if (seg_end - seg_start) > 1e-3:
+                p0 = self._sample_at_s(seg_start)
+                p1 = self._sample_at_s(seg_end)
+                dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+                norm = math.hypot(dx, dy)
+                if norm > 1e-9:
+                    return (dx / norm, dy / norm)
         w = max(1.0, float(window_mm))
         s0 = max(0.0, min(self.total_length_mm, float(s_mm)))
         s1 = min(self.total_length_mm, s0 + w)
@@ -667,6 +728,11 @@ class CarrotTracker:
         """True when path is straight (< max_angle_deg turn over lookahead_mm) with free LOS."""
         if (not self.has_path_los) or (not self._initialized):
             return False
+        if self.clamp_corners:
+            c_next = self._next_clamped_corner_s(self.progress_s)
+            if c_next is not None and (c_next - self.progress_s) <= 22.0:
+                return False
+            return True
         t0 = self.tangent_at(self.progress_s)
         t1 = self.tangent_at(min(self.total_length_mm, self.progress_s + self.lookahead_mm))
         if t0 is None or t1 is None:
@@ -800,6 +866,10 @@ class CarrotTracker:
         self.goal_reached = self.has_path_los and goal_visible and goal_dist <= hold_radius
 
         s_target = self.total_length_mm if self.goal_reached else min(self.total_length_mm, self.progress_s + self.lookahead_mm)
+        if (not self.goal_reached) and self.clamp_corners:
+            c_next = self._next_clamped_corner_s(self.progress_s)
+            if c_next is not None and s_target > c_next:
+                s_target = c_next
         target = self._sample_at_s(s_target)
 
         # LOS-clamped lookahead: prevent carrot around a 90-deg corner from pulling the ball into the wall

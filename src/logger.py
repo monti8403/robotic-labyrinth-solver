@@ -74,6 +74,7 @@ CSV_COLUMNS = [
     "u_along",
     "u_cross",
     "stall_boost",
+    "orthogonal_path",
 ]
 
 

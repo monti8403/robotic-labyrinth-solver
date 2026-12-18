@@ -161,6 +161,8 @@ def main() -> None:
     carrot = CarrotTracker(
         lookahead_mm=cfg.planner.lookahead_mm,
         acceptance_radius_mm=cfg.planner.acceptance_radius_mm,
+        clamp_corners=cfg.planner.orthogonal_path,
+        corner_switch_mm=cfg.planner.corner_switch_mm,
     )
     actuator = create_actuator(backend=backend, port=port, baud=cfg.actuator.baud)
 
@@ -244,6 +246,7 @@ def main() -> None:
     dyn_h_var = tk.BooleanVar(value=cfg.board.dynamic_homography)
     carrot_var = tk.BooleanVar(value=cfg.planner.use_carrot)
     path_frame_var = tk.BooleanVar(value=cfg.control.path_frame_control)
+    ortho_var = tk.BooleanVar(value=cfg.planner.orthogonal_path)
     edt_var = tk.BooleanVar(value=False)
     gf_var = tk.BooleanVar(value=geofence_mm > 0.0)
 
@@ -310,6 +313,8 @@ def main() -> None:
                 board_mm=cfg.board.width_mm,
                 edt_weight=cfg.planner.edt_weight,
                 los_min_clearance_mm=cfg.planner.los_min_clearance_mm,
+                orthogonal=cfg.planner.orthogonal_path,
+                turn_penalty_cells=cfg.planner.turn_penalty_cells,
             )
             plan_ms = (time.perf_counter() - t_plan0) * 1000.0
             with plan_lock:
@@ -368,6 +373,9 @@ def main() -> None:
                     dense_px = [(int(round(px * ppm)), int(round(py * ppm))) for px, py in carrot.path_mm]
                     for p1, p2 in zip(dense_px[:-1], dense_px[1:]):
                         cv2.line(hud, p1, p2, (255, 160, 0), 2)
+                    if cfg.planner.orthogonal_path and len(plan.waypoints_mm) > 2:
+                        for wx, wy in plan.waypoints_mm[1:-1]:
+                            cv2.circle(hud, (int(round(wx * ppm)), int(round(wy * ppm))), 4, (0, 220, 255), 1)
                     g_end = dense_px[-1]
                     cv2.circle(hud, g_end, int(round(cfg.planner.acceptance_radius_mm * ppm)), (0, 255, 255), 1)
                     if carrot.active_target is not None:
@@ -697,9 +705,30 @@ def main() -> None:
             f"cross_db={cfg.control.cross_deadband_mm:.1f} mm, brake_zone={cfg.control.goal_brake_zone_mm:.0f} mm)."
         )
 
+    def toggle_orthogonal() -> None:
+        nonlocal last_replan_pos, plan_gen, plan, plan_in_progress
+        cfg.planner.orthogonal_path = bool(ortho_var.get())
+        carrot.clamp_corners = cfg.planner.orthogonal_path
+        last_replan_pos = None
+        if (not open_plate_var.get()) and maze_map is not None and last_ball_found and latest_rect is not None:
+            plan_gen += 1
+            plan = None
+            plan_in_progress = False
+            with plan_lock:
+                pending_plan = None
+            _launch_astar_async(plan_gen, maze_map, (last_fx, last_fy), goal_mm, latest_rect.copy())
+        mark_dirty()
+        _solver_toast(
+            "PATH: ORTHOGONAL 90°" if cfg.planner.orthogonal_path else "PATH: 8-CONN CENTERLINE",
+            "accent",
+            2.5,
+        )
+        print(f"[INFO] Planner mode -> {'ORTHOGONAL 90°' if cfg.planner.orthogonal_path else '8-CONN CENTERLINE'}.")
+
     make_checkbutton(ctrl_card.body, "Dynamic H(t) per-frame tracking", dyn_h_var, toggle_dyn_h).pack(fill=tk.X)
     make_checkbutton(ctrl_card.body, "Carrot Pure Pursuit (dense A*)", carrot_var, toggle_carrot).pack(fill=tk.X)
     make_checkbutton(ctrl_card.body, "Path-Frame Control (v_min + quiet cross)", path_frame_var, toggle_path_frame).pack(fill=tk.X)
+    make_checkbutton(ctrl_card.body, "Orthogonal 90° Path (X/Y corners)", ortho_var, toggle_orthogonal).pack(fill=tk.X)
     make_checkbutton(ctrl_card.body, "Open-Plate Mode (M3, ignore walls)", open_plate_var, toggle_open_plate).pack(fill=tk.X)
     make_checkbutton(ctrl_card.body, "Show EDT Clearance Heatmap (e)", edt_var, mark_dirty).pack(fill=tk.X)
     make_checkbutton(ctrl_card.body, "Enable Border Geofence (g)", gf_var, toggle_geofence).pack(fill=tk.X)
@@ -1321,6 +1350,7 @@ def main() -> None:
                 "u_along": round(u_along_deg, 3),
                 "u_cross": round(u_cross_deg, 3),
                 "stall_boost": int(stall_boost and pwm_active and control_active),
+                "orthogonal_path": int(cfg.planner.orthogonal_path and (not is_open_plate)),
             }
         )
 

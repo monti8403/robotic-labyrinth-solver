@@ -91,6 +91,79 @@ def _has_line_of_sight(
     return True
 
 
+def _plan_orthogonal_astar(
+    occupancy_grid: np.ndarray,
+    edt_mm_grid: np.ndarray,
+    start: Tuple[int, int],
+    goal: Tuple[int, int],
+    mm_per_cell: float,
+    edt_weight: float,
+    turn_penalty_cells: float,
+) -> PlanResult:
+    """4-connected Manhattan A* with turn penalty and collinear compression (90-deg X/Y segments)."""
+    g_h, g_w = occupancy_grid.shape
+    dirs = ((-1, 0), (1, 0), (0, -1), (0, 1))
+    start_state = (start[0], start[1], -1)
+    h0 = float(abs(start[0] - goal[0]) + abs(start[1] - goal[1]))
+    open_heap: List[Tuple[float, int, int, int]] = [(h0, start[0], start[1], -1)]
+    came_from: Dict[Tuple[int, int, int], Tuple[int, int, int]] = {}
+    g_score: Dict[Tuple[int, int, int], float] = {start_state: 0.0}
+    closed = set()
+    expanded = 0
+    goal_state: Optional[Tuple[int, int, int]] = None
+
+    while open_heap:
+        _, r, c, d = heapq.heappop(open_heap)
+        curr = (r, c, d)
+        if curr in closed:
+            continue
+        closed.add(curr)
+        expanded += 1
+        if (r, c) == goal:
+            goal_state = curr
+            break
+
+        curr_g = g_score[curr]
+        for nd, (dr, dc) in enumerate(dirs):
+            nr, nc = r + dr, c + dc
+            if not (0 <= nr < g_h and 0 <= nc < g_w) or occupancy_grid[nr, nc] != 0:
+                continue
+            clearance_mm = float(edt_mm_grid[nr, nc])
+            wall_penalty = edt_weight * (1.0 / (1.0 + max(0.0, clearance_mm)))
+            turn_cost = turn_penalty_cells if (d != -1 and d != nd) else 0.0
+            tentative_g = curr_g + 1.0 + wall_penalty + turn_cost
+            nxt = (nr, nc, nd)
+            if nxt not in g_score or tentative_g < g_score[nxt]:
+                g_score[nxt] = tentative_g
+                came_from[nxt] = curr
+                h_val = float(abs(nr - goal[0]) + abs(nc - goal[1]))
+                heapq.heappush(open_heap, (tentative_g + h_val, nr, nc, nd))
+
+    if goal_state is None:
+        return PlanResult(success=False, path_cells=[], waypoints_mm=[], expanded_nodes=expanded)
+
+    path: List[Tuple[int, int]] = [(goal_state[0], goal_state[1])]
+    cur = goal_state
+    while cur in came_from:
+        cur = came_from[cur]
+        path.append((cur[0], cur[1]))
+    path.reverse()
+
+    # Collinear compression: keep only start, 90-degree corners, and goal
+    pruned: List[Tuple[int, int]] = [path[0]]
+    for i in range(1, len(path) - 1):
+        d1 = (path[i][0] - path[i - 1][0], path[i][1] - path[i - 1][1])
+        d2 = (path[i + 1][0] - path[i][0], path[i + 1][1] - path[i][1])
+        if d1 != d2:
+            pruned.append(path[i])
+    if len(path) > 1:
+        pruned.append(path[-1])
+
+    path_mm = [((c + 0.5) * mm_per_cell, (r + 0.5) * mm_per_cell) for (r, c) in path]
+    waypoints_mm = [((c + 0.5) * mm_per_cell, (r + 0.5) * mm_per_cell) for (r, c) in pruned]
+    return PlanResult(success=True, path_cells=path, waypoints_mm=waypoints_mm, expanded_nodes=expanded, path_mm=path_mm)
+
+
 def plan_centerline_astar(
     occupancy_grid: np.ndarray,
     edt_mm_grid: np.ndarray,
@@ -99,6 +172,8 @@ def plan_centerline_astar(
     board_mm: float,
     edt_weight: float = 3.0,
     los_min_clearance_mm: float = 2.0,
+    orthogonal: bool = False,
+    turn_penalty_cells: float = 2.5,
 ) -> PlanResult:
     """Compute optimal centerline A* path and extract pruned inflection waypoints in mm."""
     g_h, g_w = occupancy_grid.shape
@@ -113,6 +188,17 @@ def plan_centerline_astar(
     goal = _nearest_free_cell(occupancy_grid, gr, gc)
     if start is None or goal is None:
         return PlanResult(success=False, path_cells=[], waypoints_mm=[], expanded_nodes=0)
+
+    if orthogonal:
+        return _plan_orthogonal_astar(
+            occupancy_grid,
+            edt_mm_grid,
+            start,
+            goal,
+            mm_per_cell,
+            edt_weight,
+            turn_penalty_cells,
+        )
 
     neighbors = (
         (-1, 0, 1.0),

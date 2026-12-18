@@ -344,3 +344,11 @@ Branch `feat/iphone-studio-integration` (`config/phone_config.json`, `stabilizat
 - **Loop & UART Latency:** **`59.30 Hz`** effective loop rate; `uart_ack_rtt_ms` (`N = 4,647`) **`18.70 ms`** mean / **`36.55 ms`** p95 / **`95.49 ms`** max (down from `244.85 ms` mean / `890.22 ms` max before 1-in-flight ACK pacing).
 - **Control & Motion Metrics (`review_20261213_csv_metrics.py`):** `0.06 flips/s`, `0` saturations, `0` replans, `70%` stalled (`76.3 s` longest stall on bare MDF), peak speed `112 mm/s` (4 breakaways, max `122.9 mm/s`), `1× GOAL REACHED` (Seg 3 `(144, 14) mm`).
 - **Observation:** Serial queue lag and runaway `300+ mm/s` shots are resolved; remaining bottleneck is static-friction stall ceiling on bare MDF (`76.3 s` longest stall).
+
+### Orthogonal 90° Path + Progressive Stall Ramp (`exp/2026-12-18-orthogonal-path`)
+
+- **Archived CSV:** [`docs/bench_data/closedloop_enrico_20261218_164627.csv`](./bench_data/closedloop_enrico_20261218_164627.csv) (`N = 10,406`, duration `175.5 s`, `orthogonal_path=true`, `stall_ramp_deg_s=0.8`, `stall_max_extra_deg=2.0`).
+- **Loop & UART Latency:** `59.30 Hz` effective loop rate (`dt_mean = 16.86 ms`), `t_proc = 4.88 ms`, `uart_ack_rtt_ms` (`N = 6,068`) `17.81 ms` mean / `36.07 ms` p95 / `141.51 ms` max.
+- **Leg 1 (`0–53.5 s`):** first `GOAL REACHED` at `53.48 s`, `vmax = 172.7 mm/s`, `62.9%` stalled / `9.8 s` longest stall (down from `76.3 s` in `162258`), `1` replan, `404` saturations.
+- **Full Session (`175.5 s`):** `3× GOAL REACHED` (`53.48 s`, `107.65 s`, `123.84 s`), `0` failsafes, `0.49 flips/s` (`86` flips), `11` replans, global `vmax = 293.3 mm/s` (at `79.26 s`), `64.3%` stalled overall (`51.7%` / `16.2 s` longest in active phase `t < 128 s`), `2,641` saturations (`2,237` during final `40.9 s` wall-pin at `(208.3, 107.1)` for `t = 128–174 s`).
+- **Observation:** Orthogonal path + stall ramp cut longest active stall from `76.3 s` to `9.8 s` (Leg 1) / `16.2 s` (active), but exposed (a) goal-zone bouncing limit cycle (`t = 106–128 s`, `y = 105 ↔ 197 mm`, `±140–166 mm/s`) driven by high arrival speed + 2D reversal across `3.0°` backlash + ~120 ms lag + no neutral-plate parking on `goal_reached`, and (b) unbounded `+6.0°` saturation when pinned against a wall (`t = 128–174 s`, missing `max_hold` safety timeout).
