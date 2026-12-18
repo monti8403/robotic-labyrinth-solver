@@ -402,6 +402,8 @@ Bench validation is pending. Verification used simulation, archived captures and
 
 Bench result (2026-12-18 23:10, `COM3`, commit `402ac09`, 60 mm/s): 6 of 8 calibrations saved, in 16 to 31 s. Pitch spread 0.51 deg (median +0.62); roll spread 1.01 deg (median +1.88), just outside the limit. Both failures started within 15 mm of the left edge and kept the previous level. Four **Start run** drives on three different routes all reached the goal in 14.5, 20.2, 15.6 and 42.8 s (start included).
 
+Learning from runs (2026-12-18 23:40, `COM3`, commit `e8584d0`, 60 mm/s): one calibration, then 11 of 11 **Start run** drives reached the goal. The saved level moved from +1.92 / +0.22 to +1.59 / +0.59 deg and changed by at most 0.02 deg over the last three runs. No run raised the moved-base warning. Drive time did not improve: on the first route (8 runs) it stayed between 21.6 and 42.9 s.
+
 ### Relative mode bench runs (`COM7`, iPhone `1440x1080@60`, `adaptive_c = 15`, `60 mm/s`)
 
 | Run / CSV (`docs/bench_data/`) | Commit | FPS / Drops / ACK (mean / p95) | Auto-level outcome (`Level R / P`, `SD`) | Travel outcome | Peak speed / `< 5 mm/s` / Sat |
