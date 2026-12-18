@@ -2,9 +2,11 @@
 
 import argparse
 from collections import deque
+from concurrent.futures import ProcessPoolExecutor
 import csv
 from functools import lru_cache
 import math
+import os
 from pathlib import Path
 import statistics
 import sys
@@ -30,12 +32,16 @@ TIMEOUT = 120
 RADIUS = 10.05
 PLAY = (2.26, 2.99)
 PRESET = ROOT / "config/phone_config.json"
+NOMINAL = 0.5, 3.5  # breakaway tilt range per 10 mm cell
+STICKY = 1.5, 4.5  # bench run 183307 stayed stuck at a 3.75 deg push
 VARIANTS = (
-    ("Current", None, 0.18, 1.0), ("Relative 60", 60, 0.18, 1.0),
-    ("Relative 80", 80, 0.18, 1.0), ("Relative 100", 100, 0.18, 1.0),
-    ("Relative 60 / delay 0.26", 60, 0.26, 1.0),
-    ("Relative 60 / delay 0.26 / play -25%", 60, 0.26, 0.75),
-    ("Relative 60 / delay 0.26 / play +25%", 60, 0.26, 1.25),
+    ("Current", None, 0.18, 1.0, NOMINAL), ("Relative 60", 60, 0.18, 1.0, NOMINAL),
+    ("Relative 80", 80, 0.18, 1.0, NOMINAL), ("Relative 100", 100, 0.18, 1.0, NOMINAL),
+    ("Relative 60 / delay 0.26", 60, 0.26, 1.0, NOMINAL),
+    ("Relative 60 / delay 0.26 / play -25%", 60, 0.26, 0.75, NOMINAL),
+    ("Relative 60 / delay 0.26 / play +25%", 60, 0.26, 1.25, NOMINAL),
+    ("Current / sticky", None, 0.18, 1.0, STICKY), ("Relative 60 / sticky", 60, 0.18, 1.0, STICKY),
+    ("Relative 60 / sticky / delay 0.26", 60, 0.26, 1.0, STICKY),
 )
 
 
@@ -62,12 +68,12 @@ def load_map(index):
 class Ball:
     """Rolling disc with Coulomb friction and contact normals from the raw wall EDT."""
 
-    def __init__(self, pos, dist, scale, cfg, seed, delay, play_scale):
+    def __init__(self, pos, dist, scale, cfg, seed, delay, play_scale, breakaway):
         rng = np.random.default_rng(seed)
         self.x, self.y = pos
         self.vx = self.vy = 0.0
         self.dist, self.scale = dist.tolist(), scale
-        self.breakaway = rng.uniform(0.5, 3.5, (math.ceil(dist.shape[0] * scale / 10),
+        self.breakaway = rng.uniform(*breakaway, (math.ceil(dist.shape[0] * scale / 10),
                                                 math.ceil(dist.shape[1] * scale / 10))).tolist()
         self.noise = rng.normal(0.0, 0.03, (TIMEOUT * 60 + 1, 2)).tolist()
         self.model = LevelEstimator(cfg, (0.0, 0.0))
@@ -163,13 +169,13 @@ def cases(n):
 
 
 def run_case(job):
-    (index, _, initial, start, goal, seed), (_, target, delay, play_scale) = job
+    (index, _, initial, start, goal, seed), (_, target, delay, play_scale, breakaway) = job
     cfg = SystemConfig.load(PRESET)
     maze, dist, width, scale = load_map(index)
     c, p = cfg.control, cfg.planner
     c.relative_mode = target is not None
     pid = DecoupledDualPID(c)
-    ball = Ball(initial, dist, scale, c, seed, delay, play_scale)
+    ball = Ball(initial, dist, scale, c, seed, delay, play_scale, breakaway)
     tilt = pid.neutral_tilt()
     lpf = SteadyStateKalmanFilter(cfg.filter.kalman_sigma_r_mm, cfg.filter.kalman_sigma_a_mm_s2)
     rel = RelativeController(pid) if c.relative_mode else None
@@ -283,20 +289,21 @@ def report(routes, results, csv_path):
         return f"{statistics.median(data):.2f}" if data else "-"
 
     n = len(routes)
-    baseline = results[:n]
     print("| Variant | Arrivals | Median total s | Median drive s | Median auto-level s | Mean still % | Median level error deg | Peak mm/s |")
     print("|---|---:|---:|---:|---:|---:|---:|---:|")
     for i, (name, *_rest) in enumerate(VARIANTS):
         block = results[i * n:(i + 1) * n]
+        if _rest[0] is None:
+            baseline = block
         arrival, acq, err, still, peak, status = zip(*block)
         drive = [total - (leveling or 0) for total, leveling in zip(arrival, acq) if total is not None]
         print(f"| {name} | {sum(t is not None for t in arrival)}/{n} | {median(arrival)} | {median(drive)} | {median(acq)} | "
               f"{statistics.mean(still):.2f} | {median(err)} | {max(peak):.2f} |", flush=True)
-        if i:
+        if _rest[0] is not None:
             losses = [f"{case[0] + 1}:{case[1]} ({'no arrival' if new is None else f'+{new - old[0]:.1f}s'})"
                       for case, new, old in zip(routes, arrival, baseline)
                       if old[0] is not None and (new is None or new > old[0])]
-            print(f"  {name} losses against Current: {', '.join(losses) or 'none'}")
+            print(f"  {name} losses against the same-friction Current: {', '.join(losses) or 'none'}")
             print(f"  End states: {dict((s, status.count(s)) for s in sorted(set(status)))}")
 
 
@@ -312,7 +319,9 @@ def main():
     if args.per_map < 1:
         parser.error("--per-map must be positive")
     routes = list(cases(args.per_map))
-    results = [run_case((case, variant)) for variant in VARIANTS for case in routes]
+    jobs = [(case, variant) for variant in VARIANTS for case in routes]
+    with ProcessPoolExecutor(max(1, min(8, (os.cpu_count() or 2) - 2))) as pool:
+        results = list(pool.map(run_case, jobs))
     report(routes, results, args.csv)
 
 

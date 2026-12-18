@@ -1532,7 +1532,13 @@ def test_relative_level_estimator() -> None:
             est.sent(t, (5.0, 5.0))
         assert before == (tuple(est.level), tuple(est.valid_s)), condition
 
+    converged = est.valid_s[1]
+    est.valid_s[1] = 0.0
     est.track()
+    assert est.acquired[0] is not None and est.acquired[1] is None, "Only a converged axis slows down"
+    est.valid_s[1] = converged
+    est.track()
+    assert None not in est.acquired
     before = tuple(est.level)
     for _ in range(2000):
         previous = est.level[0]
@@ -1583,8 +1589,24 @@ def test_relative_field_and_goal() -> None:
     assert rel.step(4.6, start, start, (0, 0), 0.02, safe=False) == (1.25, 0.75)
     assert rel.phase == "Failsafe" and not rel.active
     assert rel.begin(5, start, maze, 100, start, goal)
-    assert rel.step(45, start, start, (0, 0), 0.02) == (0.0, 0.0)
-    assert rel.phase == "Level failed" and not rel.active
+    phases = set()
+    for i in range(1200):  # motionless ball: rocking must try both axes
+        rel.step(5 + i * 0.02, start, start, (0, 0), 0.02)
+        phases.add(rel.phase)
+    assert phases == {"Level X", "Level Y"}
+    rel.step(45, start, start, (0, 0), 0.02)
+    assert rel.active and rel.phase == "To goal" and rel.message and rel.estimator.acquired == [None, None]
+
+    cfg.unstick_max_failures = 2
+    stuck, pushes, idle = (75.0, 60.0), set(), 0
+    for i in range(1500):
+        command = rel.step(45.02 + i * 0.02, stuck, stuck, (0, 0), 0.02)
+        idle += command == pid.neutral_tilt()
+        if pid.unstick_state == 1:
+            pushes.add(tuple(round(v) for v in pid._unstick_tangent))
+    assert rel.active and not pid.unstick_limit_hit and idle == 0 and pid.unstick_failures > 40
+    assert len(pushes) == 4, pushes
+    assert rel._pulse_direction((97.0, 60.0), 0.0, -1.0) != (1.0, 0.0), "Never pulse into a wall"
     print("[PASS] Direction field around a corner and inside inflation, live speed, goal latch, dropout and timeout")
 
 

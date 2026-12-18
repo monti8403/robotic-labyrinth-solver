@@ -29,7 +29,7 @@ class LevelEstimator:
         self.level = list(prior)
         self.variance = [1.5**2] * 2
         self.valid_s = [0.0, 0.0]
-        self.acquired: tuple[float, float] | None = None
+        self.acquired: list[float | None] = [None, None]
         self._positions = deque()
         self._commands = deque()
         self._pending = deque()
@@ -102,24 +102,29 @@ class LevelEstimator:
         # Overlapping fits contribute only their fraction of one independent window.
         noise = 0.65**2 * FIT_WINDOW_S / dt
         variance = self.variance[axis]
-        if self.acquired is not None:
+        anchor = self.acquired[axis]
+        if anchor is not None:
             variance += 0.05**2 * dt
         gain = variance / (variance + noise)
         innovation = sample - self.level[axis]
         residual = max(-2.0, min(2.0, innovation))
         delta = gain * residual
-        if self.acquired is not None:
+        if anchor is not None:
             rate = self.cfg.relative_track_deg_s * dt
             delta = max(-rate, min(rate, delta))
         value = self.level[axis] + delta
-        if self.acquired is not None:
-            anchor = self.acquired[axis]
+        if anchor is not None:
             value = max(anchor - 1.5, min(anchor + 1.5, value))
         self.level[axis] = value
         # A heavily clipped innovation carries correspondingly less information.
         weight = min(1.0, 2.0 / max(1e-12, abs(innovation)))
         self.variance[axis] = (1 - gain * weight) * variance
 
+    def done(self, axis: int) -> bool:
+        return self.variance[axis] <= 0.2**2 and self.valid_s[axis] >= 2.5
+
     def track(self) -> None:
-        self.acquired = tuple(self.level)
-        self.interrupt()
+        """Slow down each axis once it has converged. The other one keeps acquiring."""
+        for axis in (0, 1):
+            if self.acquired[axis] is None and self.done(axis):
+                self.acquired[axis] = self.level[axis]

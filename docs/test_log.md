@@ -387,6 +387,8 @@ Branch `feat/iphone-studio-integration` (`config/phone_config.json`, `stabilizat
 
 ## Relative mode bench procedure
 
+**Two fixes after the first bench attempt (offline only so far).** (1) Auto-level no longer stops or waits 40 s: after 25 s the drive starts and every axis that has not converged keeps acquiring at full rate while driving. A ball stuck in both directions of one axis makes the routine rock the other one. (2) In Relative mode the unstick pulses never give up: after 3, 4 and 5 deg ahead they also push backwards and sideways, skipping directions blocked by a wall. `unstick_max_failures` still applies to the other modes. `tools/sim_maze.py` now includes a high-friction case.
+
 Bench validation is pending. Verification used simulation, archived captures and synthetic frames with the mock actuator.
 
 1. Use one closed-frame maze, one ball and one marked start, goal and open-area placement for every run. Prepare Studio with PWM off. Confirm the ball, walls and geofence in the rectified view. Keep the hardware power cut accessible. Keep hands clear before arming.

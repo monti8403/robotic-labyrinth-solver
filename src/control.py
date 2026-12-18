@@ -494,7 +494,8 @@ class DecoupledDualPID:
         """Advance the pulse sequence and report whether to hold the along integral."""
         cfg = self.cfg
         eps = 1e-12
-        max_fail = max(0, int(getattr(cfg, "unstick_max_failures", 0)))
+        # Relative mode changes the pulse direction instead of giving up.
+        max_fail = 0 if cfg.relative_mode else max(0, int(getattr(cfg, "unstick_max_failures", 0)))
         if self.unstick_limit_hit:
             if self._unstick_anchor is not None and math.dist(pos, self._unstick_anchor) > cfg.unstick_release_mm:
                 self.unstick_limit_hit = False

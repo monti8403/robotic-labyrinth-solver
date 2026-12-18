@@ -8,7 +8,7 @@ from .planner import DirectionField
 from .vision import MazeMap
 
 GOAL_RADIUS_MM = 14.0
-ACQUIRE_TIMEOUT_S = 40.0
+ACQUIRE_TIMEOUT_S = 25.0
 
 
 class RelativeController:
@@ -48,6 +48,7 @@ class RelativeController:
         self._rock_sign = 1
         self._rock_anchor = pos[0]
         self._rock_since = self._reversal_t = t
+        self._rock_stalls = 0
         self.phase = "Level X"
         self.message = ""
         return True
@@ -84,9 +85,11 @@ class RelativeController:
         if abs(pos[axis] - self._rock_anchor) >= 2.0:
             self._rock_anchor = pos[axis]
             self._rock_since = t
+            self._rock_stalls = 0
         stalled = t - self._rock_since
         if t - self._reversal_t >= 0.30 and (ahead <= stopping or stalled >= 2.1):
             self._rock_sign = sign = -sign
+            self._rock_stalls += stalled >= 2.1
             self._rock_anchor, self._rock_since, self._reversal_t = pos[axis], t, t
             stalled = 0.0
         amplitude = sign * (3 + min(2, int(stalled / 0.6)))
@@ -99,6 +102,15 @@ class RelativeController:
             excess = predicted - math.copysign(12, predicted)
             guard = max(-3.0, min(3.0, -excess / (GRAVITY_GAIN * 0.20**2)))
         return self._command(amplitude if axis == 0 else guard, amplitude if axis == 1 else guard)
+
+    def _pulse_direction(self, pos: tuple, tx: float, ty: float) -> tuple[float, float]:
+        """Every amplitude ahead first, then also backwards and sideways, skipping walls."""
+        extra = self.pid.unstick_failures - len(self.cfg.unstick_amplitudes_deg)
+        if extra < 0:
+            return tx, ty
+        ways = [d for d in ((-tx, -ty), (-ty, tx), (ty, -tx))
+                if self.field.free((pos[0] + 4 * d[0], pos[1] + 4 * d[1]))] + [(tx, ty)]
+        return ways[extra % len(ways)]
 
     def step(self, t: float, raw_pos: tuple, pos: tuple, vel: tuple, dt: float,
              found: bool = True, safe: bool = True) -> tuple[float, float]:
@@ -118,28 +130,28 @@ class RelativeController:
 
         if self.phase.startswith("Level"):
             axis = int(self.phase == "Level Y")
-            done = [sd <= 0.2 and duration >= 2.5 for sd, duration in zip(est.sd, est.valid_s)]
+            done = [est.done(0), est.done(1)]
             timed_out = t - self._acquire_start >= ACQUIRE_TIMEOUT_S
             if all(done) or timed_out:
                 self.acquire_time = t - self._acquire_start
-                if not all(est.valid_s):
-                    self.pid.relative_level = None
-                    self.cancel("Level failed")
-                    self.message = "Auto-level timeout: insufficient motion on one or both axes"
-                    return self.pid.neutral_tilt()
-                est.track()
                 self.acquired_level = tuple(est.level)
                 self.phase = "To start"
                 if timed_out:
-                    self.message = "Auto-level timeout: using partial-confidence estimate"
+                    self.message = "Auto-level incomplete: still learning the level while driving"
             else:
                 next_axis = 1 if done[est.axes.index(0)] else 0
+                if self._rock_stalls >= 2:
+                    # Stuck both ways: the other axis can free the ball, even if already measured.
+                    next_axis, self._rock_stalls = 1 - axis, 0
+                elif not done[est.axes.index(axis)]:
+                    next_axis = axis
                 if next_axis != axis:
                     self.phase = "Level Y" if next_axis else "Level X"
                     self._rock_sign = 1
                     self._rock_anchor, self._rock_since, self._reversal_t = pos[next_axis], t, t
                 return self._rock(t, pos, vel, next_axis)
 
+        est.track()
         if self.phase == "To start" and math.dist(raw_pos, self.field.goal) <= GOAL_RADIUS_MM:
             self.phase = "To goal"
             self.field = self._goal_field
@@ -177,10 +189,10 @@ class RelativeController:
         sideways = 0.0
         if abs(drift) > 2.0 and not self.field.visible(pos, predicted):
             sideways = max(-2.0, min(2.0, -cross / (GRAVITY_GAIN * horizon)))
-        pulsing = self.pid._update_unstick(pos, (tx, ty), dt)
-        if self.pid.unstick_limit_hit:
-            return self.pid.neutral_tilt()
-        if pulsing:
+        failures = self.pid.unstick_failures
+        if self.pid._update_unstick(pos, (tx, ty), dt):
+            if self.pid.unstick_failures > failures:
+                self.pid._unstick_tangent = self._pulse_direction(pos, tx, ty)
             tx, ty = self.pid._unstick_tangent
             push, sideways = self.pid.unstick_amp_deg, 0.0
         return self._command(push * tx - sideways * ty, push * ty + sideways * tx)
