@@ -53,6 +53,18 @@ class LevelEstimator:
         plate = play_step(self._commands[-1][1], command, self.cfg.relative_play_deg) if self._commands else command
         self._commands.append((t, plate))
 
+    def predict_velocity(self, t: float, vel: tuple, level: tuple, gain: tuple) -> tuple[float, float]:
+        """Add the acceleration of the commands sent in the last delay, not yet visible in `vel`."""
+        out = [float(vel[0]), float(vel[1])]
+        since = t - self.cfg.relative_delay_s
+        ends = [when for when, _ in self._commands][1:] + [t]
+        for (start, plate), end in zip(self._commands, ends):
+            span = min(end, t) - max(start, since)
+            if span > 0:
+                for i, (axis, sign) in enumerate(zip(self.axes, self.signs)):
+                    out[axis] += gain[i] * sign * (plate[i] - level[i]) * span
+        return out[0], out[1]
+
     def interrupt(self) -> None:
         self._positions.clear()
         self._pending.clear()

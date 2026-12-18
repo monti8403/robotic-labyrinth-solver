@@ -96,6 +96,7 @@ CSV_COLUMNS = [
     "aim_x_mm",
     "aim_y_mm",
     "v_ref_mm_s",
+    "relative_predict",
 ]
 
 

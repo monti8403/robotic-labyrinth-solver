@@ -248,6 +248,8 @@ class RelativeController:
         distance = math.hypot(dx, dy)
         if distance < 1e-6:
             return self.pid.neutral_tilt()
+        if self.cfg.relative_predict and self._learning:  # needs the calibrated level and gain
+            vel = est.predict_velocity(t, vel, self.pid.neutral_tilt(), self.calibration[2])
         tx, ty = dx / distance, dy / distance
         along = vel[0] * tx + vel[1] * ty
         cross = -vel[0] * ty + vel[1] * tx

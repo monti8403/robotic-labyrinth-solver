@@ -404,6 +404,8 @@ Bench result (2026-12-18 23:10, `COM3`, commit `402ac09`, 60 mm/s): 6 of 8 calib
 
 Learning from runs (2026-12-18 23:40, `COM3`, commit `e8584d0`, 60 mm/s): one calibration, then 11 of 11 **Start run** drives reached the goal. The saved level moved from +1.92 / +0.22 to +1.59 / +0.59 deg and changed by at most 0.02 deg over the last three runs. No run raised the moved-base warning. Drive time did not improve: on the first route (8 runs) it stayed between 21.6 and 42.9 s.
 
+**Delay prediction (simulation only so far).** `relative_predict` (checkbox **Delay prediction**, off by default) adds to the measured velocity the acceleration of the commands sent in the last `relative_delay_s`, using the calibrated level and gain. It acts only in **Start run**. In simulation the median speed falls from 147 to 93 mm/s and impacts from 206 to 111 per minute with similar drive time, and it still helps with a true delay of 0.12 to 0.26 s. Bench check: alternate five runs with it and five without on one route.
+
 ### Relative mode bench runs (`COM7`, iPhone `1440x1080@60`, `adaptive_c = 15`, `60 mm/s`)
 
 | Run / CSV (`docs/bench_data/`) | Commit | FPS / Drops / ACK (mean / p95) | Auto-level outcome (`Level R / P`, `SD`) | Travel outcome | Peak speed / `< 5 mm/s` / Sat |

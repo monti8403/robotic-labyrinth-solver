@@ -1713,7 +1713,28 @@ def test_level_calibration() -> None:
     assert rel.calibration == learned and rel.runs_used == 3 and "roll" in rel.message, "A moved base is reported"
     calibrate(800.0, 175.0, level)
     assert rel.phase == "Level calibrated" and rel.runs_used == 0, "Calibrating discards the earlier runs"
+
+    est = LevelEstimator(cfg, (1.0, -1.0))
+    est.sent(0.0, (1.0, -1.0))
+    assert np.allclose(est.predict_velocity(1.0, (20, -30), (1.0, -1.0), (175, 175)), (20, -30)), "Level plate"
+    est._commands.append((0.9, (3.0, -1.0)))  # +2 deg of roll sent 0.1 s ago, inside the 0.18 s delay
+    expected = [20.0, -30.0]
+    expected[est.axes[0]] += est.signs[0] * 175 * 2 * 0.1
+    assert np.allclose(est.predict_velocity(1.0, (20, -30), (1.0, -1.0), (175, 175)), expected)
+    expected[est.axes[0]] += est.signs[0] * 175 * 2 * 0.08
+    assert np.allclose(est.predict_velocity(1.4, (20, -30), (1.0, -1.0), (175, 175)), expected), "Capped at the delay"
+
+    calibrate(900.0, 175.0, level)
+    pushes = []
+    for cfg.relative_predict in (False, True):
+        assert rel.begin(1000.0, spot, maze, 200, (40.0, 100.0), goal, calibrated=True)
+        for i in range(12):  # the ball still looks motionless while the first push is in flight
+            command = rel.step(1000 + i / 60, spot, spot, (0, 0), 1 / 60)
+            rel.estimator.sent(1000 + i / 60, command)
+        pushes.append(math.dist(command, pid.neutral_tilt()))
+    assert pushes[1] < pushes[0] - 0.5, pushes
     print("[PASS] Level calibration: unknown gain recovered, failure keeps the old level, runs reuse and refine it")
+    print("[PASS] Delay prediction: in-flight commands only, weaker push while the first one is not yet visible")
 
 
 def test_relative_gui_smoke() -> None:

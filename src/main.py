@@ -267,6 +267,7 @@ def main() -> None:
     tilt_feedback_var = tk.BooleanVar(value=False)
     unstick_var = tk.BooleanVar(value=cfg.control.unstick_pulses)
     relative_var = tk.BooleanVar(value=cfg.control.relative_mode)
+    predict_var = tk.BooleanVar(value=cfg.control.relative_predict)
     relative_speed_var = tk.StringVar(value=str(cfg.control.relative_speed_mm_s))
     edt_var = tk.BooleanVar(value=False)
     gf_var = tk.BooleanVar(value=geofence_mm > 0.0)
@@ -862,6 +863,10 @@ def main() -> None:
         else:
             _solver_toast(relative.message, "amber")
 
+    def toggle_predict() -> None:
+        cfg.control.relative_predict = predict_var.get()
+        mark_dirty()
+
     def apply_relative_speed(*_args) -> None:
         try:
             speed = float(relative_speed_var.get())
@@ -880,6 +885,7 @@ def main() -> None:
     make_checkbutton(ctrl_card.body, "Tilt feedback", tilt_feedback_var, toggle_tilt_feedback).pack(fill=tk.X)
     make_checkbutton(ctrl_card.body, "Unstick pulses", unstick_var, toggle_unstick).pack(fill=tk.X)
     make_checkbutton(ctrl_card.body, "Relative mode", relative_var, toggle_relative).pack(fill=tk.X)
+    make_checkbutton(ctrl_card.body, "Delay prediction (Start run)", predict_var, toggle_predict).pack(fill=tk.X)
     rel_row = tk.Frame(ctrl_card.body, bg=THEME["card"])
     rel_row.pack(fill=tk.X)
     make_button(rel_row, "Calibrate level",
@@ -1660,6 +1666,7 @@ def main() -> None:
                 "aim_x_mm": rel_aim[0] if rel_aim else "",
                 "aim_y_mm": rel_aim[1] if rel_aim else "",
                 "v_ref_mm_s": relative.v_ref if relative.v_ref is not None else "",
+                "relative_predict": int(cfg.control.relative_predict) if cfg.control.relative_mode else "",
             }
         )
 
