@@ -35,11 +35,15 @@ class DirectionField:
     """Goal-rooted shortest paths with a soft cost over the first 4 mm of clearance."""
 
     # Camera height draws the walls up to some mm off. Beyond one ball radius the nearest
-    # free cell could be on the other side of the wall.
+    # free cell could be on the other side of the wall, so the ball looks up to twice as far
+    # only for a cell it can reach without crossing a wall.
     SNAP_MM = 10.0
 
-    def __init__(self, grid: np.ndarray, clearance: np.ndarray, goal: tuple, board_mm: float) -> None:
+    def __init__(self, grid: np.ndarray, clearance: np.ndarray, goal: tuple, board_mm: float,
+                 walls: Optional[np.ndarray] = None) -> None:
         self.grid = grid
+        self._walls = walls  # top-view wall mask, before the inflation by the ball radius
+        self._board_mm = board_mm
         self.cell_mm = board_mm / grid.shape[1]
         self.goal = goal
         h, w = grid.shape
@@ -48,6 +52,7 @@ class DirectionField:
         self._next = {}
         self._length = {}
         self._path_cell = None
+        self._route_cells = None
         if root is None:
             return
         if not self.free(goal):
@@ -125,6 +130,25 @@ class DirectionField:
                 return False
         return True
 
+    def _nearest_route_cell(self, pos: tuple) -> Optional[tuple[int, int]]:
+        if self._route_cells is None:
+            self._route_cells = np.array(list(self._length))
+        cells = self._route_cells
+        centres = (cells[:, ::-1] + 0.5) * self.cell_mm
+        dist = np.hypot(*(centres - pos).T)
+        order = np.argsort(dist, kind="stable")
+        if dist[order[0]] <= self.SNAP_MM:
+            return tuple(int(v) for v in cells[order[0]])
+        if self._walls is None:
+            return None
+        order = order[dist[order] <= 2 * self.SNAP_MM]
+        h, w = self._walls.shape
+        steps = np.linspace(0, 1, 60)[None, :, None]  # one sample every 0.33 mm at most
+        points = (np.asarray(pos) + (centres[order] - pos)[:, None] * steps) * w / self._board_mm
+        cols, rows = np.clip(points[..., 0].astype(int), 0, w - 1), np.clip(points[..., 1].astype(int), 0, h - 1)
+        reachable = order[~self._walls[rows, cols].any(axis=1)]
+        return tuple(int(v) for v in cells[reachable[0]]) if len(reachable) else None
+
     def aim(self, x: float, y: float):
         """Return (visible point, remaining distance in mm, outgoing unit vector or None)."""
         pos = x, y
@@ -133,11 +157,10 @@ class DirectionField:
             if not self._length:
                 return None
             # The ball is pressed on a wall drawn too thick: steer from the nearest cell with a route.
-            cell = min(self._length, key=lambda c: (c[0] - cell[0]) ** 2 + (c[1] - cell[1]) ** 2)
-            centre = self._centre(cell)
-            if math.dist(pos, centre) > self.SNAP_MM:
+            cell = self._nearest_route_cell(pos)
+            if cell is None:
                 return None
-            x, y = pos = centre
+            x, y = pos = self._centre(cell)
         if self.visible(pos, self.goal):
             return self.goal, math.dist(pos, self.goal), None
         if cell != self._path_cell:

@@ -42,8 +42,8 @@ class RelativeController:
         if not calibrate and self.calibration is None:
             self.message = "Calibrate the level first"
             return False
-        self._start_field = DirectionField(maze.occupancy_grid, maze.edt_mm_grid, start, board_mm)
-        self._goal_field = DirectionField(maze.occupancy_grid, maze.edt_mm_grid, goal, board_mm)
+        self._start_field = DirectionField(maze.occupancy_grid, maze.edt_mm_grid, start, board_mm, maze.walls_bin_px)
+        self._goal_field = DirectionField(maze.occupancy_grid, maze.edt_mm_grid, goal, board_mm, maze.walls_bin_px)
         if self._start_field.aim(*pos) is None or self._goal_field.aim(*start) is None:
             self.message = "Place ball in free space and select a reachable start and goal"
             return False

@@ -788,6 +788,15 @@ def test_relative_field_and_goal() -> None:
         target, remaining, _ = field.aim(*pos)
         assert field.free(target) and remaining > 0, pos
     assert field.aim(47.0, 30.0)[0][1] > 30, "From the left side the route goes down around the wall"
+    # In a corner drawn too thick the free cell can be more than 10 mm away: use it unless a wall is in between.
+    corner = np.ones((50, 50), np.uint8)
+    corner[11:40, 11:40] = 0
+    corner_edt = cv2.distanceTransform(1 - corner, cv2.DIST_L2, cv2.DIST_MASK_PRECISE) * 2
+    no_wall, wall = np.zeros((500, 500), np.uint8), np.zeros((500, 500), np.uint8)
+    wall[90:95, :] = 255
+    assert DirectionField(corner, corner_edt, goal, 100.0, no_wall).aim(14.0, 14.0) is not None
+    assert DirectionField(corner, corner_edt, goal, 100.0, wall).aim(14.0, 14.0) is None, "Never across a wall"
+    assert DirectionField(corner, corner_edt, goal, 100.0, no_wall).aim(4.0, 4.0) is None, "Too far"
     thick_maze = MazeMap(thick, thick, thick, thick_edt, 0.0)
     near = RelativeController(PlateDrive(SystemConfig().control))
     near.calibration = ((0.0, 0.0), (0.1, 0.1), (175.0, 175.0))
@@ -1047,8 +1056,7 @@ def test_studio_window() -> None:
         for step in ("Markers", "Top view", "Walls", "Ball"):
             app.vision_screen.select(step)
             with patch.object(app.vision_screen, "show", wraps=app.vision_screen.show) as shown:
-                pause(0.5)
-            assert shown.call_count >= 4, f"{step} is not live: {shown.call_count} images in 0.5 s"
+                wait(lambda: shown.call_count >= 5, f"{step} is not live")
         app.show_screen("Run")
         calibrate()
         opened = fake["opened"]
@@ -1059,14 +1067,14 @@ def test_studio_window() -> None:
         # Safety: ball lost, ball at the border, no images.
         for name, value in (("x", None), ("x", 6), ("frame", False)):
             fake.update(frame=True, x=250)
-            wait(lambda: app.state.ball, "ball back")
+            wait(lambda: app.state.ball and math.dist(app.ball, (110, 110)) < 2, "ball back")
             calibrate()
             fake[name] = value
             wait(lambda: actuator.last_cmd == trim, f"neutral at once with {name}={value}", 0.4)
             wait(lambda: relative.phase == "Failsafe", f"failsafe with {name}={value}")
             assert app.state.notice.startswith("Stopped")
         fake.update(frame=True, x=250)
-        wait(lambda: app.state.ball, "ball back")
+        wait(lambda: app.state.ball and math.dist(app.ball, (110, 110)) < 2, "ball back")
 
         # Start run needs a level and a start point, then reaches the goal.
         assert not usable(run.run)
