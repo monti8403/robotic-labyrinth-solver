@@ -75,8 +75,8 @@
   },
   "planner": {
     "goal_xy_mm": [
-      158.4,
-      115.28
+      67.32,
+      53.68
     ]
   },
   "control": {
@@ -104,8 +104,8 @@
     "unstick_release_mm": 1.5,
     "relative_speed_mm_s": 60.0,
     "relative_start_xy_mm": [
-      25.96,
-      20.68
+      159.28,
+      15.84
     ],
     "relative_delay_s": 0.18,
     "relative_play_deg": [

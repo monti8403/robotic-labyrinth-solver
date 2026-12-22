@@ -183,13 +183,16 @@ class ImagePane(ctk.CTkFrame):
             return
         width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
         ih, iw = self._image.shape[:2]
-        dw, dh, ox, oy, _scale = compute_letterbox(width, height, iw, ih)
+        dw, dh, ox, oy, scale = compute_letterbox(width, height, iw, ih)
         window = ImageWin.HWND(self.canvas.winfo_id())
         for box in ((0, 0, ox, height), (ox + dw, 0, width, height), (ox, 0, ox + dw, oy), (ox, oy + dh, ox + dw, height)):
             if box[0] < box[2] and box[1] < box[3]:
                 BACKGROUND.draw(window, box)
-        code = cv2.COLOR_GRAY2RGB if self._image.ndim == 2 else cv2.COLOR_BGR2RGB
-        ImageWin.Dib(Image.fromarray(cv2.cvtColor(self._image, code))).draw(window, (ox, oy, ox + dw, oy + dh))
+        image = self._image
+        if scale < 1:  # Windows drops pixels when it shrinks an image and leaves dark specks
+            image = cv2.resize(image, (dw, dh), interpolation=cv2.INTER_AREA)
+        code = cv2.COLOR_GRAY2RGB if image.ndim == 2 else cv2.COLOR_BGR2RGB
+        ImageWin.Dib(Image.fromarray(cv2.cvtColor(image, code))).draw(window, (ox, oy, ox + dw, oy + dh))
 
     def _clicked(self, event: tk.Event) -> None:
         if self._image is None or self._on_click is None:

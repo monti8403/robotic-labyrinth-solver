@@ -450,3 +450,17 @@ Session CSV `closedloop_enrico_20261218_203205.csv` (45 MB, kept locally in `log
 - **Run 8:** a dark speck about 1 mm wide at `(99, 147) mm` was segmented as a wall. Reproduced offline on an earlier photo: the speck disappears at `adaptive_c` 16 and 17 with the walls intact; from 18 one wall on the right starts to lose pixels.
 - **Frame rate:** one lost corner marker forces a full-frame search on every frame (23 to 30 FPS). With `LOCKED (4/4)` the same PC runs at 60 FPS.
 - **Limits:** ball placement was not the same in every run and drive times overlap, so 60 and 100 mm/s cannot be ranked. The shim test was not run.
+
+### Final version bench runs (`COM3`, iPhone `1440x1080@60`, `adaptive_c = 15`, 60 mm/s) - 2026-12-22
+
+| Session | Code | Calibration | **Start run** outcome | Drive (s) |
+| :--- | :--- | :--- | :--- | :--- |
+| `125449`, `130345` | `df14d4b`, before the clean-up | 2 of 2 | **7/7 Goal reached** | 28.3, 14.0, 32.0, 31.3, 39.0, 22.7, 32.1 |
+| `135008` | first version of the new window | failed | none | - |
+| `135928` | `a5a8137`, new window | 45.3 s, SD 0.24 / 0.17 deg | **0/3, No route** | stopped after 4.8, 9.1, 5.9 |
+| [`141210.csv`](./bench_data/closedloop_enrico_20261222_141210.csv) | `90b7305`, route fix | 59.5 s, SD 0.24 / 0.18 deg | **2/2 Goal reached** | 35.9, 31.1 |
+
+- **`135008`:** drawing the image in a large window took about 30 ms and the loop fell from 60 to about 17 Hz. This may be why the calibration failed; it was not tested separately. The image is now painted by Windows directly (about 2 ms) and the loop stays at 60 Hz.
+- **`135928`, No route:** the start was in the top-left corner. The ball rolled on and touched the outer wall, which is drawn too thick because of the camera height. The nearest free cell was 10.3 to 10.7 mm away and the limit was 10 mm. The ball now looks up to 20 mm away, and beyond 10 mm it takes only a cell it can reach without crossing a wall.
+- **`141210`, two routes:** start `(26, 21)` to goal `(158, 115)`, then start `(159, 16)` to goal `(67, 54)` mm. During the drives: 60 Hz, capture to PC 32.4 ms median (34.5 ms p95), processing 4.4 ms median (5.4 ms p95).
+- Only `141210.csv` is in git; the other session files are kept locally.
