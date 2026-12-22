@@ -4,67 +4,73 @@
 **Professor:** Dr. Ramón A. Suárez Fernández  
 **Repository Purpose:** Complete, reproducible software, calibration tools, firmware integration, real-time logging, and verified literature references for Delivery 3 (Final Defense & Evaluation).
 
+A camera looks at a 220 x 220 mm labyrinth from above. The program finds the walls and the ball, plans the way to the goal and tilts the plate with two servos, 60 times a second.
+
+![Run screen](docs/img/studio_run.png)
+
+**How the code works:** [study guide, PDF in Italian](docs/Guida_codice_labirinto_e1r0.pdf), with the vision chapter linked to the course lessons.
+
+## Quick Start (Windows)
+
+1. Install Python 3.10 or newer.
+2. Connect the iPhone by USB, open the iMuninn app and connect the ESP32 by USB.
+3. Double-click `Labyrinth_Studio.bat`. The first start installs the packages and takes a few minutes. The ESP32 port is found automatically.
+4. On the **Run** screen:
+   1. Clear hands and shadows from the plate and press **Rescan walls**.
+   2. Choose the points with **Set start** and **Set goal**, then click on the image.
+   3. Turn on the servo power (SW1) and press **Arm servos**.
+   4. Put the ball at least 30 mm from the edge and press **Calibrate level** (up to 60 s). Repeat it after moving the base or restarting the program.
+   5. Press **Start run**. The ball goes to the start first, then to the goal.
+
+**STOP** or the space bar turns off the servo pulses at any time. SW1 cuts the servo power.
+
+The **Vision** screen shows each step live (markers, top view, walls, ball) with its settings: HSV ranges, threshold method, clean-up, ball shape. Changes act at once and are kept with **Save**.
+
+![Vision screen](docs/img/studio_vision.png)
+
+Other ways to start it:
+
+```powershell
+.\Labyrinth_Studio.bat --camera 0                                              # USB webcam instead of the iPhone
+.\.venv\Scripts\python.exe -m src.main --config config\phone_config.json --dry-run  # no ESP32
+.\.venv\Scripts\python.exe tools\run_unit_tests.py                             # offline tests
+```
+
+Messages go to `logs/studio.log`, and every session writes a CSV with one row per frame in `logs/`.
+
+## First-time ESP32 setup
+
+Flash `firmware/enrico_esp32_e0r2/Labirinto_ESP32_e0r2/Labirinto_ESP32_e0r2.ino`. With SW1 open, check the protocol:
+
+```powershell
+python firmware/enrico_esp32_e0r2/Cursori_labirinto.py --prova COM3
+```
+
+Run the same command without `--prova` to check neutral, direction and limits. The procedure is in `firmware/enrico_esp32_e0r0/Design_firmware_e0r0.md` §8.
+
 ## Repository Structure
 
 ```text
-Consegna Finale/
+├── Labyrinth_Studio.bat      # Starts the program
 ├── config/
-│   └── system_config.json        # All physical dimensions, HSV bounds, PID gains, serial settings
-├── docs/
-│   ├── references_and_sota.md    # Verified academic citations & State-of-the-Art comparison
-│   └── test_log.md               # Chronological bench test diary (for Actas & Delivery 3)
-├── firmware/
-│   └── enrico_esp32_e0r0/        # ESP32 Arduino firmware (closed-form IK, ramp, watchdog, ACK latency) + Cursori GUI
-├── logs/                         # Experimental CSV timing & trajectory logs (generated at runtime)
+│   ├── phone_config.json     # Final configuration (iPhone), used by the launcher
+│   └── ...                   # Webcam and big-ball presets, one archived bench preset
 ├── src/
-│   ├── config.py                 # Dataclasses + JSON config persistence
-│   ├── actuator.py               # Abstract Actuator interface (Enrico ESP32, Zephyr PCA9685, Mock)
-│   ├── vision.py                 # Homography (4 colored markers), Otsu/HSV maze segmentation, ball tracking + 1st-order LPF
-│   ├── planner.py                # 100x100 Cost-Weighted A* (EDT penalty accumulated in g(n)) + LOS pruning
-│   ├── control.py                # Decoupled Dual-Axis Digital PID (derivative-on-measurement, anti-windup, ±6° clamp)
-│   ├── logger.py                 # Real per-stage latency & closed-loop state CSV profiler
-│   └── main.py                   # Real-time 30 Hz closed-loop runner + failsafe watchdog + debug HUD
-└── tools/
-    ├── check_hardware.py         # Detect available COM ports and USB webcams (FPS/resolution check)
-    └── calibrate_vision.py       # Interactive webcam calibration: exposure/distortion check, 4 markers (or 4-click), HSV sliders
+│   ├── main.py               # Studio: per-frame loop, safety, commands to the ESP32
+│   ├── vision.py             # Homography from 4 markers, walls, ball detection, Kalman filter
+│   ├── planner.py            # Direction field from every cell to the goal
+│   ├── relative.py           # Level calibration, then drive to start and goal
+│   ├── level.py              # Level, gain and friction from the ball motion; delay prediction
+│   ├── control.py            # Roll and pitch, backlash compensation, unstick pulses
+│   ├── actuator.py           # ESP32 link, simulated board
+│   ├── ui_run.py, ui_vision.py, theme.py, ui_tk.py   # Interface and camera thread
+│   └── config.py, logger.py  # JSON configuration, CSV log
+├── tools/                    # iPhone capture, latency and backlash measurements, simulator, tests
+├── firmware/                 # ESP32 programs: enrico_esp32_e0r2 is the one in use
+├── hardware/                 # CAD and wiring
+└── docs/                     # Study guide, test log, bench data, references
 ```
 
-## Quick Start
+## Results
 
-1. **Create virtual environment & install dependencies:**
-   ```powershell
-   python -m venv .venv
-   .\.venv\Scripts\Activate.ps1
-   pip install -r requirements.txt
-   ```
-
-2. **Bench Step 1 — Verify Hardware & Servo Mechanical Limits (Enrico's Firmware):**
-   - Flash `firmware/enrico_esp32_e0r0/Labirinto_ESP32/Labirinto_ESP32.ino` to ESP32.
-   - Run protocol check with **servos OFF** (SW1 open):
-     ```powershell
-     python firmware/enrico_esp32_e0r0/Cursori_labirinto.py --prova COM3
-     ```
-   - Calibrate neutral, µs/deg, direction, and safe mechanical limits using the GUI:
-     ```powershell
-     python firmware/enrico_esp32_e0r0/Cursori_labirinto.py COM3
-     ```
-   - Follow `firmware/enrico_esp32_e0r0/Design_firmware_e0r0.md` §8 and record all measured values in `docs/test_log.md`.
-
-3. **Bench Step 2 — Webcam & HSV Calibration:**
-   ```powershell
-   python tools/check_hardware.py
-   python tools/calibrate_vision.py --camera 0
-   ```
-   - Use `m` for manual 4-click corner calibration (before gluing markers) or automatic detection of 4 colored corner markers.
-   - Tune HSV trackbars for corner markers and ball, inspect Otsu wall segmentation, and press `s` to save into `config/system_config.json`.
-
-4. **Bench Step 3 — Run Closed-Loop System:**
-   - Dry-run without ESP32 hardware (vision + A* + PID + CSV profiling):
-     ```powershell
-     python -m src.main --camera 0 --dry-run
-     ```
-   - Live closed-loop with ESP32 (`enrico` protocol):
-     ```powershell
-     python -m src.main --camera 0 --backend enrico --port COM3
-     ```
-   - Emergency stop at any time: press **`SPACE`** or **`q`** (immediately commands neutral / stop), or open hardware switch **SW1**.
+With the calibrated level, 38 of 41 **Start run** drives reached the goal on the same labyrinth. The 3 failures had one cause, now fixed; the final version has been run 2 times, both to the goal. Details and earlier tests are in [`docs/test_log.md`](docs/test_log.md).

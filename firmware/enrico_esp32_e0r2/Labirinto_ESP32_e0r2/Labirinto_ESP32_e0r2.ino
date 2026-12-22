@@ -32,8 +32,8 @@
 #endif
 
 // ---------------------------------------------------------------------------
-// COSTANTI (unico blocco). Valori iniziali = scelta provvisoria, da sostituire con le
-// misure del banco (passi 1-4 della procedura, Design_firmware_e0r0.md par. 8).
+// COSTANTI (unico blocco). Neutri, versi e limiti misurati su tavola montata
+// (procedura: Design_firmware_e0r0.md par. 8). US_PER_GRADO e' una stima.
 // ---------------------------------------------------------------------------
 #define VERSIONE_FW "e0r2"
 

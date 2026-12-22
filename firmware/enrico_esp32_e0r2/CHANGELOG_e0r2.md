@@ -11,7 +11,7 @@
    - `ACK <seq> <t_ms>` is emitted immediately upon applying the new PWM duty.
    - Retained the gentle `500 µs/s` ramp **exclusively** for safety return to neutral when the `500 ms` watchdog triggers.
 3. **Provisional `US_PER_GRADO` Update:**
-   - Updated placeholder from `10.0` to `11.1 µs/deg` (consistent with `~45°` sweep per `+500 µs` measured on bench); `TARATURA_MISURATA` remains `false` until mounted platform calibration (`NEUTRO_US`, `VERSO`, `MIN_US`, `MAX_US`) is completed.
+   - Updated placeholder from `10.0` to `11.1 µs/deg` (consistent with `~45°` sweep per `+500 µs` measured on bench); `TARATURA_MISURATA` is `true` since the calibration on the mounted platform (`NEUTRO_US`, `VERSO`, `MIN_US`, `MAX_US`).
 4. **Updated Bench Tool (`Cursori_labirinto.py`):**
    - Default port set to `COM7` and `--prova` Step 4 updated to validate immediate `ACK` + direct jump behavior.
 

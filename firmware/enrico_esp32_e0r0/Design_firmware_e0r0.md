@@ -44,7 +44,7 @@ Dopo questo lavoro si aggiorna la simulazione MATLAB sulla geometria finale: è 
 
 **Hardware** (funzionante, confermato da Gano il 09/11)
 - ESP32 DEVKIT V1 via USB, porta COM3, board `esp32:esp32:esp32doit-devkit-v1`, core Espressif 3.x (3.3.4 per gli sketch esistenti, **3.3.12** installato al 10/11; lo sketch esistente blocca le versioni < 3).
-- Due TowerPro MG945. Segnali su **GPIO25** e **GPIO26** con 220 Ω in serie e pull-down 10 kΩ, schema `../schematic_circuit/schematic_e0r1/`.
+- Due TowerPro MG945. Segnali su **GPIO25** e **GPIO26** con 220 Ω in serie e pull-down 10 kΩ, schema `hardware/electrical/schematic_e0r1/`.
 - Alimentazione servi Philips 5,5 V / 1,5 A con interruttore SW1 e GND comune. 1,5 A non copre due stalli (circa 1,2 A ciascuno da scheda TowerPro): un inceppamento meccanico può far cedere l'alimentazione.
 
 **Codice esistente da riusare** (stesse scelte, già verificate)
@@ -77,7 +77,7 @@ Indici dei servi in tutto il sistema: **servo 0 = lato X** (albero in pianta a +
 
 - La modalità è implicita nel tipo di comando: passare da `S` a `T` (o viceversa) è lecito, e il cambio di bersaglio passa comunque dalla rampa.
 - `S`/`T` con il firmware fermo → `ERR` (comando ignorato, nessun movimento). `T` con taratura non misurata → `ERR`.
-- **Solo un comando `S`/`T` valido e accettato rinfresca il watchdog.**
+- **`A` avvia il watchdog quando abilita il PWM; poi solo un comando `S`/`T` valido e accettato lo rinfresca.**
 - **Numero di sequenza facoltativo** (scelta mia, per misurare la latenza senza cambiare il protocollo in futuro): `S <us0> <us1> <seq>` e `T <roll> <pitch> <seq>`, con `seq` intero. Se presente, la ESP32 risponde `ACK <seq> <t_ms>` nel passo del ciclo in cui scrive per la prima volta su LEDC i µs derivati da quel comando (`t_ms` = `millis()` della scheda). Senza `seq` nessuna risposta, come sopra. Lo strumento cursori non lo usa; serve alla futura misura della latenza PC → impulso.
 - Valori fuori finestra (µs) o oltre il limite di inclinazione: vengono **tagliati**, non rifiutati, e la telemetria lo segnala. Posa irraggiungibile dalla cinematica inversa: comando **rifiutato**, il bersaglio precedente resta valido, la telemetria lo segnala.
 

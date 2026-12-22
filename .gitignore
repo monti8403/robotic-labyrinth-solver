@@ -14,6 +14,7 @@ Thumbs.db
 
 # Runtime logs & temporary captures (keep directory via .gitkeep)
 logs/*.csv
+logs/*.log
 logs/*.png
 logs/*.avi
 logs/*.mp4

@@ -1,4 +1,7 @@
 opencv-python>=4.8.0
 numpy>=1.24.0
 pyserial>=3.5
+pillow>=10.0
+customtkinter==6.0.0
+imuninn[video]==0.4.0
 matplotlib>=3.7.0

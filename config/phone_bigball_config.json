@@ -1,0 +1,136 @@
+{
+  "camera": {
+    "index": 1,
+    "width": 1280,
+    "height": 720,
+    "fps": 30,
+    "use_dshow": true,
+    "auto_exposure": true,
+    "exposure": -6.0,
+    "camera_matrix": null,
+    "dist_coeffs": null,
+    "source": "phone_usb",
+    "phone_address": "",
+    "phone_format": "1440x1080@60",
+    "phone_stabilization": "off",
+    "phone_lens": "wide"
+  },
+  "board": {
+    "board_mm": 220.0,
+    "board_width_mm": 220.0,
+    "board_height_mm": 220.0,
+    "rectified_px": 500,
+    "manual_corners_px": null,
+    "cached_homography": [
+      [
+        0.49183797712381033,
+        -0.014920582220172911,
+        -192.47686296852694
+      ],
+      [
+        -0.006676847958467374,
+        0.5023858152551999,
+        -64.18840066305707
+      ],
+      [
+        -4.415301488377927e-05,
+        -4.207103210000442e-05,
+        1.0
+      ]
+    ],
+    "dynamic_homography": true
+  },
+  "marker_hsv": {
+    "h_low": 168,
+    "h_high": 10,
+    "s_low": 130,
+    "s_high": 255,
+    "v_low": 80,
+    "v_high": 255,
+    "min_area_px": 60,
+    "max_area_px": 15000,
+    "min_circularity": 0.45
+  },
+  "ball_hsv": {
+    "h_low": 90,
+    "h_high": 138,
+    "s_low": 50,
+    "s_high": 255,
+    "v_low": 40,
+    "v_high": 255,
+    "min_area_px": 120,
+    "max_area_px": 5000,
+    "min_circularity": 0.25
+  },
+  "maze": {
+    "wall_mode": "adaptive",
+    "manual_gray_thresh": 95,
+    "adaptive_block_size": 31,
+    "adaptive_c": 15,
+    "morph_close_px": 5,
+    "ball_radius_mm": 12.0,
+    "safety_margin_mm": 0.0,
+    "grid_size": 100,
+    "close_outer_border": true,
+    "wall_hsv": {
+      "h_low": 65,
+      "h_high": 105,
+      "s_low": 55,
+      "s_high": 255,
+      "v_low": 60,
+      "v_high": 255,
+      "min_area_px": 20,
+      "max_area_px": 200000,
+      "min_circularity": 0.0
+    }
+  },
+  "filter": {
+    "max_jump_mm": 25.0,
+    "kalman_sigma_r_mm": 0.03,
+    "kalman_sigma_a_mm_s2": 50.0
+  },
+  "planner": {
+    "goal_xy_mm": [
+      152.0,
+      15.0
+    ]
+  },
+  "control": {
+    "tilt_max_deg": 6.0,
+    "invert_x": true,
+    "invert_y": true,
+    "swap_xy": false,
+    "roll_trim_deg": 1.36,
+    "pitch_trim_deg": 1.64,
+    "backlash_roll_deg": 2.26,
+    "backlash_pitch_deg": 2.99,
+    "backlash_hysteresis_deg": 0.35,
+    "backlash_ramp_deg": 3.0,
+    "failsafe_timeout_ms": 500.0,
+    "unstick_amplitudes_deg": [
+      1.8,
+      2.5,
+      3.5
+    ],
+    "unstick_observe_deg": 0.8,
+    "unstick_pulse_s": 0.2,
+    "unstick_observe_s": 0.3,
+    "unstick_anchor_mm": 1.0,
+    "unstick_stall_s": 0.3,
+    "unstick_release_mm": 1.5,
+    "relative_speed_mm_s": 60.0,
+    "relative_start_xy_mm": null,
+    "relative_delay_s": 0.18,
+    "relative_play_deg": [
+      2.26,
+      2.99
+    ],
+    "relative_track_deg_s": 0.1
+  },
+  "actuator": {
+    "backend": "enrico",
+    "port": "COM7",
+    "baud": 115200,
+    "use_seq_ack": true
+  }
+}
