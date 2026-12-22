@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import List, Optional
 
@@ -106,31 +106,19 @@ class MazeConfig:
 
 @dataclass
 class FilterConfig:
-    lpf_cutoff_hz: float = 4.5
     max_jump_mm: float = 25.0
-    mode: str = "ema"  # "ema" | "kalman"
     kalman_sigma_r_mm: float = 0.03
     kalman_sigma_a_mm_s2: float = 50.0
 
 
 @dataclass
 class PlannerConfig:
-    edt_weight: float = 3.0
-    los_min_clearance_mm: float = 2.0
-    acceptance_radius_mm: float = 8.0
-    use_carrot: bool = True
-    lookahead_mm: float = 32.0
     goal_xy_mm: List[float] = field(default_factory=lambda: [180.0, 180.0])
 
 
 @dataclass
 class ControlConfig:
-    kp: float = 0.18
-    ki: float = 0.01
-    kd: float = 0.12
     tilt_max_deg: float = 6.0
-    integral_limit: float = 25.0
-    integral_deadband_mm: float = 0.0
     invert_x: bool = False
     invert_y: bool = False
     swap_xy: bool = False
@@ -140,21 +128,7 @@ class ControlConfig:
     backlash_pitch_deg: float = 0.0
     backlash_hysteresis_deg: float = 0.15
     backlash_ramp_deg: float = 0.0
-    controller_mode: str = "classic_pid"  # "classic_pid" | "smooth_pid" | "cascade_vel"
-    cascade_v_max_mm_s: float = 45.0
-    stiction_ff_deg: float = 0.0
-    path_frame_control: bool = False
-    v_min_mm_s: float = 20.0
-    rolling_ff_deg: float = 0.0
-    cross_deadband_mm: float = 4.0
-    goal_brake_zone_mm: float = 35.0
-    geofence_margin_mm: float = 25.0
     failsafe_timeout_ms: float = 500.0
-    tilt_ki_per_s: float = 2.0
-    tilt_correction_limit_deg: float = 2.0
-    tilt_deadzone_deg: float = 0.3
-    tilt_ref_delay_s: float = 0.12
-    unstick_pulses: bool = False
     unstick_amplitudes_deg: List[float] = field(default_factory=lambda: [3.0, 4.0, 5.0])
     unstick_observe_deg: float = 1.0
     unstick_pulse_s: float = 0.2
@@ -162,14 +136,9 @@ class ControlConfig:
     unstick_anchor_mm: float = 1.0
     unstick_stall_s: float = 0.3
     unstick_release_mm: float = 1.5
-    unstick_max_failures: int = 0  # 0 = unlimited; >0 stops pulses at same spot (safety)
-    overspeed_brake_mm_s: float = 140.0
-    goal_park_speed_mm_s: float = 25.0
-    relative_mode: bool = False
     relative_speed_mm_s: float = 60.0
     relative_start_xy_mm: Optional[List[float]] = None
     relative_delay_s: float = 0.18
-    relative_predict: bool = True  # act on the velocity the commands already sent will produce
     relative_play_deg: List[float] = field(default_factory=lambda: [2.26, 2.99])
     relative_track_deg_s: float = 0.1
 
@@ -194,10 +163,6 @@ class ControlConfig:
             raise ValueError("Unstick durations and distances must be finite and positive")
         if not math.isfinite(self.unstick_observe_deg) or self.unstick_observe_deg < 0.0:
             raise ValueError("Unstick observe amplitude must be finite and nonnegative")
-        if not all(math.isfinite(value) and value >= 0.0 for value in (
-            self.tilt_ki_per_s, self.tilt_correction_limit_deg, self.tilt_deadzone_deg, self.tilt_ref_delay_s,
-        )):
-            raise ValueError("Tilt feedback tuning values must be finite and nonnegative")
 
 
 @dataclass
@@ -232,24 +197,32 @@ class SystemConfig:
             cfg.save(p)
             return cfg
         raw = json.loads(p.read_text(encoding="utf-8"))
-        maze_raw = dict(raw.get("maze", {}))
-        wall_hsv_raw = maze_raw.pop("wall_hsv", None)
-        maze_cfg = (
-            MazeConfig(**maze_raw, wall_hsv=HSVRangeConfig(**wall_hsv_raw))
-            if isinstance(wall_hsv_raw, dict)
-            else MazeConfig(**maze_raw)
+        ignored = len(raw.keys() - {item.name for item in fields(cls)})
+
+        def known(config_type, values):
+            nonlocal ignored
+            names = {item.name for item in fields(config_type)}
+            ignored += len(values.keys() - names)
+            return {key: value for key, value in values.items() if key in names}
+
+        maze_raw = known(MazeConfig, raw.get("maze", {}))
+        wall_hsv = maze_raw.pop("wall_hsv", None)
+        if isinstance(wall_hsv, dict):
+            maze_raw["wall_hsv"] = HSVRangeConfig(**known(HSVRangeConfig, wall_hsv))
+        cfg = cls(
+            camera=CameraConfig(**known(CameraConfig, raw.get("camera", {}))),
+            board=BoardConfig(**known(BoardConfig, raw.get("board", {}))),
+            marker_hsv=HSVRangeConfig(**known(HSVRangeConfig, raw.get("marker_hsv", {}))),
+            ball_hsv=HSVRangeConfig(**known(HSVRangeConfig, raw.get("ball_hsv", {}))),
+            maze=MazeConfig(**maze_raw),
+            filter=FilterConfig(**known(FilterConfig, raw.get("filter", {}))),
+            planner=PlannerConfig(**known(PlannerConfig, raw.get("planner", {}))),
+            control=ControlConfig(**known(ControlConfig, raw.get("control", {}))),
+            actuator=ActuatorConfig(**known(ActuatorConfig, raw.get("actuator", {}))),
         )
-        return cls(
-            camera=CameraConfig(**raw.get("camera", {})),
-            board=BoardConfig(**raw.get("board", {})),
-            marker_hsv=HSVRangeConfig(**raw.get("marker_hsv", {})),
-            ball_hsv=HSVRangeConfig(**raw.get("ball_hsv", {})),
-            maze=maze_cfg,
-            filter=FilterConfig(**raw.get("filter", {})),
-            planner=PlannerConfig(**raw.get("planner", {})),
-            control=ControlConfig(**raw.get("control", {})),
-            actuator=ActuatorConfig(**raw.get("actuator", {})),
-        )
+        if ignored:
+            print(f"[INFO] Ignored {ignored} unknown config keys in {p.name}")
+        return cfg
 
     def save(self, path: Path | str = DEFAULT_CONFIG_PATH) -> None:
         p = Path(path)

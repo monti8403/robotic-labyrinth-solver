@@ -3,7 +3,7 @@
 - Planar homography from 4 colored corner markers (DLT via cv2.getPerspectiveTransform)
 - Maze wall segmentation (Otsu, adaptive, manual or HSV) + full-res morphological dilation + exact EDT
 - HSV + morphological gating + spatial moments sub-pixel ball tracking
-- Single-frame jump gate, then a steady-state Kalman filter or a 1st-order low-pass (EMA)
+- Single-frame jump gate, then a steady-state Kalman filter
 """
 
 from __future__ import annotations
@@ -44,38 +44,6 @@ def hsv_mask(hsv_img: np.ndarray, cfg: HSVRangeConfig) -> np.ndarray:
     return cv2.bitwise_or(cv2.inRange(hsv_img, lower1, upper1), cv2.inRange(hsv_img, lower2, upper2))
 
 
-class FirstOrderLowPassFilter:
-    """1st-order recursive IIR low-pass filter (EMA) derived via backward-Euler
-    discretization of G(s) = 1 / (1 + tau*s), with tau = 1 / (2*pi*f_c).
-
-    Reference: Astrom & Hagglund (2006), Oppenheim & Schafer (2010).
-    """
-
-    def __init__(self, cutoff_hz: float = 4.5) -> None:
-        self.cutoff_hz = max(0.1, float(cutoff_hz))
-        self._pos: Optional[Tuple[float, float]] = None
-
-    def reset(self) -> None:
-        self._pos = None
-
-    def update(self, x_mm: float, y_mm: float, dt_s: float) -> Tuple[float, float, float, float]:
-        """Return (x_filt, y_filt, vx_mm_s, vy_mm_s)."""
-        if self._pos is None or dt_s <= 1e-6:
-            self._pos = (x_mm, y_mm)
-            return x_mm, y_mm, 0.0, 0.0
-
-        omega_dt = 2.0 * math.pi * self.cutoff_hz * dt_s
-        alpha = omega_dt / (1.0 + omega_dt)
-
-        prev_x, prev_y = self._pos
-        fx = alpha * x_mm + (1.0 - alpha) * prev_x
-        fy = alpha * y_mm + (1.0 - alpha) * prev_y
-        vx = (fx - prev_x) / dt_s
-        vy = (fy - prev_y) / dt_s
-        self._pos = (fx, fy)
-        return fx, fy, vx, vy
-
-
 class SteadyStateKalmanFilter:
     """Constant-velocity position and velocity estimate on each image axis."""
 
@@ -114,29 +82,21 @@ class SteadyStateKalmanFilter:
 
 
 def step_ball_filter(
-    lpf: Union[FirstOrderLowPassFilter, SteadyStateKalmanFilter],
+    kalman: SteadyStateKalmanFilter,
     found: bool,
     x_mm: float,
     y_mm: float,
     dt_s: float,
-    prev_found: bool,
-    max_dt_s: float = 0.25,
 ) -> Tuple[float, float, float, float]:
-    """Hold position while missing and apply the active filter's gap policy."""
-    if isinstance(lpf, SteadyStateKalmanFilter):
-        gap_s = lpf._gap_s + dt_s
-        if gap_s > 0.1 + 1e-12:
-            lpf.reset()
-        if found:
-            lpf._gap_s = 0.0
-            return lpf.update(x_mm, y_mm, gap_s)
-        lpf._gap_s = gap_s if lpf._pos is not None else 0.0
-        return (*(lpf._pos or (0.0, 0.0)), 0.0, 0.0)
-    if not found:
-        return (lpf._pos[0], lpf._pos[1], 0.0, 0.0) if lpf._pos is not None else (0.0, 0.0, 0.0, 0.0)
-    if (not prev_found) or (dt_s > max_dt_s):
-        lpf.reset()
-    return lpf.update(x_mm, y_mm, dt_s)
+    """Hold position during a dropout and reset the filter after a long gap."""
+    gap_s = kalman._gap_s + dt_s
+    if gap_s > 0.1 + 1e-12:
+        kalman.reset()
+    if found:
+        kalman._gap_s = 0.0
+        return kalman.update(x_mm, y_mm, gap_s)
+    kalman._gap_s = gap_s if kalman._pos is not None else 0.0
+    return (*(kalman._pos or (0.0, 0.0)), 0.0, 0.0)
 
 
 @dataclass

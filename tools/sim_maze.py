@@ -1,4 +1,4 @@
-"""Reproduce the paired maze benchmark or replay level estimation on archived runs."""
+"""Benchmark calibrated maze driving or replay level estimation on archived runs."""
 
 import argparse
 from collections import deque
@@ -18,9 +18,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from src.config import SystemConfig
-from src.control import CarrotTracker, DecoupledDualPID
+from src.control import PlateDrive
 from src.level import LevelEstimator, play_step
-from src.planner import plan_centerline_astar
 from src.relative import RelativeController
 from src.vision import MazeMap, SteadyStateKalmanFilter
 
@@ -35,12 +34,12 @@ PRESET = ROOT / "config/phone_config.json"
 NOMINAL = 0.5, 3.5  # breakaway tilt range per 10 mm cell
 STICKY = 1.5, 4.5  # bench run 183307 stayed stuck at a 3.75 deg push
 VARIANTS = (
-    ("Current", None, 0.18, 1.0, NOMINAL), ("Relative 60", 60, 0.18, 1.0, NOMINAL),
+    ("Relative 60", 60, 0.18, 1.0, NOMINAL),
     ("Relative 80", 80, 0.18, 1.0, NOMINAL), ("Relative 100", 100, 0.18, 1.0, NOMINAL),
     ("Relative 60 / delay 0.26", 60, 0.26, 1.0, NOMINAL),
     ("Relative 60 / delay 0.26 / play -25%", 60, 0.26, 0.75, NOMINAL),
     ("Relative 60 / delay 0.26 / play +25%", 60, 0.26, 1.25, NOMINAL),
-    ("Current / sticky", None, 0.18, 1.0, STICKY), ("Relative 60 / sticky", 60, 0.18, 1.0, STICKY),
+    ("Relative 60 / sticky", 60, 0.18, 1.0, STICKY),
     ("Relative 60 / sticky / delay 0.26", 60, 0.26, 1.0, STICKY),
 )
 
@@ -172,89 +171,51 @@ def run_case(job):
     (index, _, initial, start, goal, seed), (_, target, delay, play_scale, breakaway) = job
     cfg = SystemConfig.load(PRESET)
     maze, dist, width, scale = load_map(index)
-    c, p = cfg.control, cfg.planner
-    c.relative_mode = target is not None
-    pid = DecoupledDualPID(c)
+    c = cfg.control
+    c.relative_speed_mm_s = target
+    drive = PlateDrive(c)
     ball = Ball(initial, dist, scale, c, seed, delay, play_scale, breakaway)
-    tilt = pid.neutral_tilt()
-    lpf = SteadyStateKalmanFilter(cfg.filter.kalman_sigma_r_mm, cfg.filter.kalman_sigma_a_mm_s2)
-    rel = RelativeController(pid) if c.relative_mode else None
-    tracker = CarrotTracker(p.lookahead_mm, p.acceptance_radius_mm)
-    stage = start
-    off_since = last_replan_pos = None
-    last_replan = -math.inf
-
-    def plan(pos):
-        result = plan_centerline_astar(maze.occupancy_grid, maze.edt_mm_grid, pos, stage, width,
-                                      p.edt_weight, p.los_min_clearance_mm)
-        tracker.set_path(result.path_mm)
-
-    if rel:
-        c.relative_speed_mm_s = target
-        assert rel.begin(0, initial, maze, width, start, goal)
-    else:
-        plan(initial)
-    arrival = None
+    tilt = drive.neutral_tilt()
+    kalman = SteadyStateKalmanFilter(cfg.filter.kalman_sigma_r_mm, cfg.filter.kalman_sigma_a_mm_s2)
+    rel = RelativeController(drive)
+    if not rel.begin(0, initial, maze, width, initial, initial, calibrate=True):
+        return None, None, None, 0.0, 0.0, rel.message
+    arrival = calibration_time = error = None
     still = peak = 0
     status = "Timeout"
     dispatch = 0
+    last_sent = tilt
     for i in range(TIMEOUT * 60):
         t = i * DT
         nx, ny = ball.noise[i]
         raw = ball.x + nx, ball.y + ny
-        fx, fy, vx, vy = lpf.update(*raw, DT)
+        _, _, vx, vy = kalman.update(*raw, DT)
         speed = math.hypot(ball.vx, ball.vy)
         still += int(speed < 5)
         peak = max(peak, speed)
-        if rel:
-            cmd = rel.step(t, raw, raw, (vx, vy), DT)
-            if rel.phase == "Goal reached":
-                arrival = t
-            if not rel.active:
-                status = rel.phase
-        else:
-            if math.dist(raw, stage) <= p.acceptance_radius_mm:
-                if stage == goal:
-                    arrival, status = t, "Goal reached"
-                else:
-                    stage = goal
-                    plan((fx, fy))
-                    off_since = last_replan_pos = None
-            if tracker._initialized:
-                seg = tracker.cross_track_err_mm
-                if seg > 25 or not tracker.has_path_los:
-                    off_since = t if off_since is None else off_since
-                else:
-                    off_since = last_replan_pos = None
-                duplicate = last_replan_pos is not None and math.dist((fx, fy), last_replan_pos) < 15 and seg <= 25
-                if off_since is not None and t - off_since >= 1.2 and t - last_replan >= 2.5 and not duplicate:
-                    last_replan, last_replan_pos, off_since = t, (fx, fy), None
-                    pid.abort_unstick()
-                    if seg > 25:
-                        pid.reset(reset_backlash=False)
-                    plan((fx, fy))
-            aim = tracker.update(fx, fy, maze.occupancy_grid, width) if tracker.active_target is not None else None
-            cmd = pid.neutral_tilt()
-            if aim is not None:
-                out = pid.update(aim, (fx, fy), (vx, vy), DT, tracker.tangent_at(tracker.progress_s),
-                                 tracker.remaining_length_mm, tracker.is_straight_ahead(20),
-                                 tracker.has_path_los, not tracker.goal_reached)
-                cmd = out.roll_deg, out.pitch_deg
-                if out.unstick_cancelled:
-                    cmd = pid.neutral_tilt()
+        if rel.phase == "Level calibrated":
+            if not rel.begin(t, raw, maze, width, start, goal, last_sent):
+                status = rel.message
+                break
+        cmd = rel.step(t, raw, raw, (vx, vy), DT)
         # A dispatch between camera frames holds the command from the latest frame.
         if dispatch * SEND_S < t + DT - 1e-10:
             sent_t = dispatch * SEND_S
             dispatch += 1
             ball.send(sent_t, cmd)
-            if rel and rel.active:
-                rel.estimator.sent(sent_t, tuple(round(v, 2) for v in cmd))
-        if arrival is not None or (rel and not rel.active):
+            last_sent = tuple(round(v, 2) for v in cmd)
+            if rel.active:
+                rel.estimator.sent(sent_t, last_sent)
+        if rel.phase == "Level calibrated":
+            calibration_time = rel.acquire_time
+            error = math.dist(rel.calibration[0], ball.level)
+        elif not rel.active:
+            status = rel.phase
+            if status == "Goal reached":
+                arrival = t
             break
         tilt = ball.tick(i, tilt)
-    acq = rel.acquire_time if rel else None
-    error = math.dist(rel.acquired_level, ball.level) if rel and rel.acquired_level is not None else None
-    return arrival, acq, error, 100 * still / (i + 1), peak, status
+    return arrival, calibration_time, error, 100 * still / (i + 1), peak, status
 
 
 def replay():
@@ -280,7 +241,7 @@ def report(routes, results, csv_path):
         with csv_path.open("w", newline="", encoding="utf-8") as stream:
             writer = csv.writer(stream)
             writer.writerow(("variant", "map", "case", "seed", "placement", "start", "goal",
-                             "arrival_s", "auto_level_s", "level_error_deg_l2", "still_pct", "peak_mm_s", "status"))
+                             "arrival_s", "calibration_s", "level_error_deg_l2", "still_pct", "peak_mm_s", "status"))
             for ((m, n, pos, start, goal, seed), variant), row in zip(jobs, results):
                 writer.writerow((variant[0], MAPS[m][0], n, seed, pos, start, goal, *row))
 
@@ -289,22 +250,15 @@ def report(routes, results, csv_path):
         return f"{statistics.median(data):.2f}" if data else "-"
 
     n = len(routes)
-    print("| Variant | Arrivals | Median total s | Median drive s | Median auto-level s | Mean still % | Median level error deg | Peak mm/s |")
+    print("| Variant | Arrivals | Median total s | Median drive s | Median calibration s | Mean still % | Median level error deg | Peak mm/s |")
     print("|---|---:|---:|---:|---:|---:|---:|---:|")
-    for i, (name, *_rest) in enumerate(VARIANTS):
+    for i, (name, *_) in enumerate(VARIANTS):
         block = results[i * n:(i + 1) * n]
-        if _rest[0] is None:
-            baseline = block
         arrival, acq, err, still, peak, status = zip(*block)
         drive = [total - (leveling or 0) for total, leveling in zip(arrival, acq) if total is not None]
         print(f"| {name} | {sum(t is not None for t in arrival)}/{n} | {median(arrival)} | {median(drive)} | {median(acq)} | "
               f"{statistics.mean(still):.2f} | {median(err)} | {max(peak):.2f} |", flush=True)
-        if _rest[0] is not None:
-            losses = [f"{case[0] + 1}:{case[1]} ({'no arrival' if new is None else f'+{new - old[0]:.1f}s'})"
-                      for case, new, old in zip(routes, arrival, baseline)
-                      if old[0] is not None and (new is None or new > old[0])]
-            print(f"  {name} losses against the same-friction Current: {', '.join(losses) or 'none'}")
-            print(f"  End states: {dict((s, status.count(s)) for s in sorted(set(status)))}")
+        print(f"  End states: {dict((s, status.count(s)) for s in sorted(set(status)))}")
 
 
 def main():
@@ -320,8 +274,14 @@ def main():
         parser.error("--per-map must be positive")
     routes = list(cases(args.per_map))
     jobs = [(case, variant) for variant in VARIANTS for case in routes]
-    with ProcessPoolExecutor(max(1, min(8, (os.cpu_count() or 2) - 2))) as pool:
-        results = list(pool.map(run_case, jobs))
+    try:
+        pool = ProcessPoolExecutor(max(1, min(8, (os.cpu_count() or 2) - 2)))
+    except PermissionError:
+        print("[INFO] Worker processes unavailable. Running the benchmark serially.")
+        results = list(map(run_case, jobs))
+    else:
+        with pool:
+            results = list(pool.map(run_case, jobs))
     report(routes, results, args.csv)
 
 

@@ -50,7 +50,7 @@
     "wall_mode": "adaptive",
     "manual_gray_thresh": 95,
     "adaptive_block_size": 31,
-    "adaptive_c": 30,
+    "adaptive_c": 15,
     "morph_close_px": 5,
     "ball_radius_mm": 10.05,
     "safety_margin_mm": 0.0,

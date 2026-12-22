@@ -150,9 +150,6 @@ class LevelEstimator:
         weight = min(1.0, 2.0 / max(1e-12, abs(innovation)))
         self.variance[axis] = (1 - gain * weight) * variance
 
-    def done(self, axis: int) -> bool:
-        return self.variance[axis] <= 0.2**2 and self.valid_s[axis] >= 2.5
-
     def fit(self, axis: int, earlier: list = ()) -> tuple[float, float, float] | None:
         """Level, gain and level SD from acceleration = gain * (plate - level) - friction * direction."""
         samples = [*earlier, *self.samples[axis]]
@@ -174,9 +171,3 @@ class LevelEstimator:
         covariance = np.linalg.pinv((model * w[:, None]).T @ model) * scale**2 * FIT_WINDOW_S / FIT_STEP_S
         gradient = np.array([-offset / gain**2, 1 / gain, 0.0])
         return offset / gain, gain, math.sqrt(gradient @ covariance @ gradient)
-
-    def track(self) -> None:
-        """Slow down each axis once it has converged. The other one keeps acquiring."""
-        for axis in (0, 1):
-            if self.acquired[axis] is None and self.done(axis):
-                self.acquired[axis] = self.level[axis]

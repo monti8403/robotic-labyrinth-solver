@@ -1,14 +1,13 @@
-"""Auto-level and direction-field driving, shared by Studio and the simulator."""
+"""Level calibration and direction-field driving, shared by Studio and the simulator."""
 
 import math
 
-from .control import DecoupledDualPID, axes_to_tilt
+from .control import PlateDrive, axes_to_tilt
 from .level import CALIBRATION_GAIN, CALIBRATION_IMPACT_ACCEL, GRAVITY_GAIN, LevelEstimator
 from .planner import DirectionField
 from .vision import MazeMap
 
 GOAL_RADIUS_MM = 14.0
-ACQUIRE_TIMEOUT_S = 25.0
 CALIBRATION_TIMEOUT_S = 60.0
 CALIBRATION_AMPLITUDES_DEG = (1.0, 1.5, 2.0, 2.5)
 CALIBRATION_STEP_S = 2.5
@@ -18,9 +17,9 @@ BASE_MOVED_DEG = 1.0
 
 
 class RelativeController:
-    def __init__(self, pid: DecoupledDualPID) -> None:
-        self.pid = pid
-        self.cfg = pid.cfg
+    def __init__(self, drive: PlateDrive) -> None:
+        self.drive = drive
+        self.cfg = drive.cfg
         self.estimator: LevelEstimator | None = None
         self.phase = "Idle"
         self.message = ""
@@ -30,17 +29,17 @@ class RelativeController:
         self.calibration: tuple[tuple[float, float], tuple[float, float], tuple[float, float]] | None = None
         self.runs_used = 0
         self._pool: tuple[list, list] = ([], [])  # motion since the last calibration, per tilt axis
-        self._calibrating = self._learning = False
+        self._calibrating = False
 
     @property
     def active(self) -> bool:
         return self.phase in ("Level X", "Level Y", "To start", "To goal")
 
     def begin(self, t: float, pos: tuple, maze: MazeMap, board_mm: float, start: tuple, goal: tuple,
-              last_sent: tuple | None = None, *, calibrate: bool = False, calibrated: bool = False) -> bool:
-        """Auto-level then drive. `calibrate` only measures the level, `calibrated` drives with the measured one."""
+              last_sent: tuple | None = None, *, calibrate: bool = False) -> bool:
+        """Calibrate the level or drive with the last saved calibration."""
         self.cancel("Idle")
-        if calibrated and self.calibration is None:
+        if not calibrate and self.calibration is None:
             self.message = "Calibrate the level first"
             return False
         self._start_field = DirectionField(maze.occupancy_grid, maze.edt_mm_grid, start, board_mm)
@@ -50,22 +49,19 @@ class RelativeController:
             return False
         self._start_xy, self._goal_xy = start, goal
         self.field = self._start_field
-        self.pid.reset(reset_backlash=False)
-        self.pid.backlash_roll.reset(0.0)
-        self.pid.backlash_pitch.reset(0.0)
+        self.drive.backlash_roll.reset(0.0)
+        self.drive.backlash_pitch.reset(0.0)
         if last_sent is None:
-            last_sent = self.pid.neutral_tilt()
-        self._calibrating, self._learning = calibrate, calibrated
-        self._previous_level = self.pid.relative_level
-        if calibrated:
-            self.pid.relative_level = self.calibration[0]
-        self.estimator = (LevelEstimator(self.cfg, self.pid.neutral_tilt(), CALIBRATION_GAIN, CALIBRATION_IMPACT_ACCEL)
-                          if calibrate or calibrated else LevelEstimator(self.cfg, self.pid.neutral_tilt()))
+            last_sent = self.drive.neutral_tilt()
+        self._calibrating = calibrate
+        self._previous_level = self.drive.relative_level
+        if not calibrate:
+            self.drive.relative_level = self.calibration[0]
+        self.estimator = LevelEstimator(self.cfg, self.drive.neutral_tilt(), CALIBRATION_GAIN, CALIBRATION_IMPACT_ACCEL)
         self.estimator.sent(t, last_sent)
         self._next_fit, self._fits = t, [None, None]
         self._acquire_start = t
         self.acquire_time = None
-        self.acquired_level = None
         self._rock_origin = pos
         self._rock_sign = 1
         self._rock_anchor = pos[0]
@@ -73,31 +69,31 @@ class RelativeController:
         self._rock_stalls = 0
         self.phase = "Level X"
         self.message = ""
-        if calibrated:
+        if not calibrate:
             self.estimator.variance = [sd**2 for sd in self.calibration[1]]
             self.estimator.acquired = list(self.calibration[0])
-            self.acquire_time, self.acquired_level = 0.0, self.calibration[0]
+            self.acquire_time = 0.0
             self.phase = "To start"
         return True
 
     def cancel(self, phase: str = "Cancelled") -> None:
         if self._calibrating:  # interrupted: a partial level must not replace the previous one
-            self.pid.relative_level = self._previous_level
+            self.drive.relative_level = self._previous_level
             self._calibrating = False
         self.phase = phase
         self.message = ""
         self.aim_xy, self.v_ref = None, None
-        self.pid.abort_unstick()
+        self.drive.abort_unstick()
         if self.estimator is not None:
             self.estimator.interrupt()
 
     def _command(self, ux: float, uy: float) -> tuple[float, float]:
         r, p = axes_to_tilt(ux, uy, self.cfg.invert_x, self.cfg.invert_y, self.cfg.swap_xy)
-        lr, lp = self.pid.neutral_tilt()
+        lr, lp = self.drive.neutral_tilt()
         # Compensate offsets in the level frame, so updating level cannot flip the backlash state.
         limit = min(6.0, abs(self.cfg.tilt_max_deg))
-        return (max(-limit, min(limit, lr + self.pid.backlash_roll.apply(r))),
-                max(-limit, min(limit, lp + self.pid.backlash_pitch.apply(p))))
+        return (max(-limit, min(limit, lr + self.drive.backlash_roll.apply(r))),
+                max(-limit, min(limit, lp + self.drive.backlash_pitch.apply(p))))
 
     def _rock(self, t: float, pos: tuple, vel: tuple, axis: int) -> tuple[float, float]:
         assert self.field is not None
@@ -122,10 +118,9 @@ class RelativeController:
             self._rock_stalls += stalled >= 2.1
             self._rock_anchor, self._rock_since, self._reversal_t = pos[axis], t, t
             stalled = 0.0
-        base = 3
-        if self._calibrating:  # several small tilts: they separate the ball's gain from the level
-            base = CALIBRATION_AMPLITUDES_DEG[int((t - self._acquire_start) / CALIBRATION_STEP_S)
-                                              % len(CALIBRATION_AMPLITUDES_DEG)]
+        # Small tilts separate the ball's gain from the level.
+        base = CALIBRATION_AMPLITUDES_DEG[int((t - self._acquire_start) / CALIBRATION_STEP_S)
+                                          % len(CALIBRATION_AMPLITUDES_DEG)]
         amplitude = sign * (base + min(2, int(stalled / 0.6)))
         cross = 1 - axis
         drift = pos[cross] - self._rock_origin[cross]
@@ -162,13 +157,13 @@ class RelativeController:
             self._pool[axis].extend(est.samples[axis])
         level, gain, sd = zip(*values)
         self.calibration = level, sd, gain
-        self.pid.relative_level = level
+        self.drive.relative_level = level
         self.runs_used += 1
         return ""
 
     def _pulse_direction(self, pos: tuple, tx: float, ty: float) -> tuple[float, float]:
         """Every amplitude ahead first, then also backwards and sideways, skipping walls."""
-        extra = self.pid.unstick_failures - len(self.cfg.unstick_amplitudes_deg)
+        extra = self.drive.unstick_failures - len(self.cfg.unstick_amplitudes_deg)
         if extra < 0:
             return tx, ty
         ways = [d for d in ((-tx, -ty), (-ty, tx), (ty, -tx))
@@ -180,27 +175,27 @@ class RelativeController:
         if not safe:
             self.cancel("Failsafe")
         if not self.active:
-            return self.pid.neutral_tilt()
+            return self.drive.neutral_tilt()
         assert self.field is not None and self.estimator is not None
         est = self.estimator
         est.observe(t, raw_pos, found, self.field.grid, self.field.cell_mm)
         if not found:
-            self.pid.abort_unstick()
+            self.drive.abort_unstick()
             self.aim_xy, self.v_ref = None, None
-            return self.pid.neutral_tilt()
+            return self.drive.neutral_tilt()
         if any(est.valid_s):
-            self.pid.relative_level = tuple(est.level)
+            self.drive.relative_level = tuple(est.level)
 
         if self.phase.startswith("Level"):
             axis = int(self.phase == "Level Y")
-            done = self._calibrated_axes(t) if self._calibrating else [est.done(0), est.done(1)]
-            timed_out = t - self._acquire_start >= (CALIBRATION_TIMEOUT_S if self._calibrating else ACQUIRE_TIMEOUT_S)
-            if self._calibrating and (all(done) or timed_out):
+            done = self._calibrated_axes(t)
+            timed_out = t - self._acquire_start >= CALIBRATION_TIMEOUT_S
+            if all(done) or timed_out:
                 if all(done):
                     level, gain, sd = zip(*((float(a), float(b), float(c)) for a, b, c in self._fits))
                     self.calibration = level, sd, gain
                     self.acquire_time = t - self._acquire_start
-                    self.acquired_level = self.pid.relative_level = level
+                    self.drive.relative_level = level
                     self._calibrating = False
                     self._pool, self.runs_used = est.samples, 0
                     self.cancel("Level calibrated")
@@ -208,48 +203,38 @@ class RelativeController:
                     missing = " and ".join(name for name, ok in zip(("roll", "pitch"), done) if not ok)
                     self.cancel("Calibration failed")
                     self.message = f"Level not saved: {missing} not reliable. Move the ball to a wider area and retry"
-                return self.pid.neutral_tilt()
-            if all(done) or timed_out:
-                self.acquire_time = t - self._acquire_start
-                self.acquired_level = tuple(est.level)
-                self.phase = "To start"
-                if timed_out:
-                    self.message = "Auto-level incomplete: still learning the level while driving"
-            else:
-                next_axis = 1 if done[est.axes.index(0)] else 0
-                if self._rock_stalls >= 2:
-                    # Stuck both ways: the other axis can free the ball, even if already measured.
-                    next_axis, self._rock_stalls = 1 - axis, 0
-                elif not done[est.axes.index(axis)]:
-                    next_axis = axis
-                if next_axis != axis:
-                    self.phase = "Level Y" if next_axis else "Level X"
-                    self._rock_sign = 1
-                    self._rock_anchor, self._rock_since, self._reversal_t = pos[next_axis], t, t
-                return self._rock(t, pos, vel, next_axis)
+                return self.drive.neutral_tilt()
+            next_axis = 1 if done[est.axes.index(0)] else 0
+            if self._rock_stalls >= 2:
+                # Stuck both ways: the other axis can free the ball, even if already measured.
+                next_axis, self._rock_stalls = 1 - axis, 0
+            elif not done[est.axes.index(axis)]:
+                next_axis = axis
+            if next_axis != axis:
+                self.phase = "Level Y" if next_axis else "Level X"
+                self._rock_sign = 1
+                self._rock_anchor, self._rock_since, self._reversal_t = pos[next_axis], t, t
+            return self._rock(t, pos, vel, next_axis)
 
-        est.track()
         if self.phase == "To start" and math.dist(raw_pos, self._start_xy) <= GOAL_RADIUS_MM:
             self.phase = "To goal"
             self.field = self._goal_field
-            self.pid.abort_unstick()
+            self.drive.abort_unstick()
         if self.phase == "To goal" and math.dist(raw_pos, self._goal_xy) <= GOAL_RADIUS_MM:
             self.cancel("Goal reached")
-            if self._learning:
-                self.message = self._learn_from_run()
-            return self.pid.neutral_tilt()
+            self.message = self._learn_from_run()
+            return self.drive.neutral_tilt()
         aim = self.field.aim(*pos)
         if aim is None:
             self.cancel("No route")
             self.message = "No reachable direction from the ball"
-            return self.pid.neutral_tilt()
+            return self.drive.neutral_tilt()
         self.aim_xy, _, turn = aim
         dx, dy = self.aim_xy[0] - pos[0], self.aim_xy[1] - pos[1]
         distance = math.hypot(dx, dy)
         if distance < 1e-6:
-            return self.pid.neutral_tilt()
-        if self.cfg.relative_predict and self._learning:  # needs the calibrated level and gain
-            vel = est.predict_velocity(t, vel, self.pid.neutral_tilt(), self.calibration[2])
+            return self.drive.neutral_tilt()
+        vel = est.predict_velocity(t, vel, self.drive.neutral_tilt(), self.calibration[2])
         tx, ty = dx / distance, dy / distance
         along = vel[0] * tx + vel[1] * ty
         cross = -vel[0] * ty + vel[1] * tx
@@ -270,10 +255,10 @@ class RelativeController:
         sideways = 0.0
         if abs(drift) > 2.0 and not self.field.visible(pos, predicted):
             sideways = max(-2.0, min(2.0, -cross / (GRAVITY_GAIN * horizon)))
-        failures = self.pid.unstick_failures
-        if self.pid._update_unstick(pos, (tx, ty), dt):
-            if self.pid.unstick_failures > failures:
-                self.pid._unstick_tangent = self._pulse_direction(pos, tx, ty)
-            tx, ty = self.pid._unstick_tangent
-            push, sideways = self.pid.unstick_amp_deg, 0.0
+        failures = self.drive.unstick_failures
+        if self.drive.update_unstick(pos, (tx, ty), dt):
+            if self.drive.unstick_failures > failures:
+                self.drive.unstick_tangent = self._pulse_direction(pos, tx, ty)
+            tx, ty = self.drive.unstick_tangent
+            push, sideways = self.drive.unstick_amp_deg, 0.0
         return self._command(push * tx - sideways * ty, push * ty + sideways * tx)

@@ -787,6 +787,7 @@ def main() -> int:
         print("\n[STOP] Operator stop: PWM OFF.")
     except ActuatorFault as exc:
         print(f"\n[ERROR] {exc}")
+        return 1
     except KeyboardInterrupt:
         print("\n[INTERRUPTED] PWM OFF.")
     finally:
