@@ -1,1 +1,1 @@
-imuninn[video]==0.4.0  # phone camera test (tools/phone_camera.py)
+imuninn[video]==0.4.0  # iPhone camera in Labyrinth Studio and bench tools
