@@ -1498,7 +1498,7 @@ def main() -> None:
             elif was_goal_reached and not now_goal_reached and use_carrot_now:
                 _solver_toast("GOAL LOST — tracking path", "amber", 2.5)
             if active_wp is not None:
-                park_v = float(getattr(cfg.control, "goal_park_speed_mm_s", 25.0))
+                park_v = float(cfg.control.goal_park_speed_mm_s)
                 if now_goal_reached and (not is_open_plate) and park_v > 0.0 and math.hypot(vx, vy) < park_v:
                     pid.abort_unstick()
                     roll_cmd, pitch_cmd = pid.neutral_tilt()

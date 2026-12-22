@@ -1,9 +1,9 @@
 """Classical Computer Vision pipeline aligned with Szeliski (2022) and the UPM course:
 - Optional radial undistortion (if camera_matrix/dist_coeffs calibrated)
 - Planar homography from 4 colored corner markers (DLT via cv2.getPerspectiveTransform)
-- Automatic Otsu maze wall segmentation + full-res morphological dilation + exact EDT
+- Maze wall segmentation (Otsu, adaptive, manual or HSV) + full-res morphological dilation + exact EDT
 - HSV + morphological gating + spatial moments sub-pixel ball tracking
-- 1st-order digital low-pass filter (EMA) parameterized by physical cutoff frequency f_c
+- Single-frame jump gate, then a steady-state Kalman filter or a 1st-order low-pass (EMA)
 """
 
 from __future__ import annotations
@@ -266,15 +266,25 @@ class VisionPipeline:
             return cv2.remap(frame_bgr, self._map1, self._map2, cv2.INTER_LINEAR)
         return frame_bgr
 
+    def _marker_mask(self, img_bgr: np.ndarray) -> np.ndarray:
+        """Binary mask of the marker color: Gaussian blur, HSV range, opening, closing."""
+        blurred = cv2.GaussianBlur(img_bgr, (5, 5), 0)
+        hsv = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
+        mask = hsv_mask(hsv, self.cfg.marker_hsv)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self._kernel_3)
+        return cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self._kernel_5)
+
+    @staticmethod
+    def _valid_quad(ordered: np.ndarray) -> bool:
+        """Reject degenerate or tiny quads (e.g. fragments on one object) before computing H."""
+        edges = [float(np.linalg.norm(ordered[(i + 1) % 4] - ordered[i])) for i in range(4)]
+        return min(edges) >= 60.0 and cv2.contourArea(ordered) >= 5000.0 and cv2.isContourConvex(ordered)
+
     def detect_colored_markers(self, frame_bgr: np.ndarray) -> Tuple[Optional[np.ndarray], np.ndarray]:
         """Detect the 4 colored corner markers using HSV segmentation + spatial moments.
         Returns (ordered_4x2_corners_or_None, binary_mask).
         """
-        blurred = cv2.GaussianBlur(frame_bgr, (5, 5), 0)
-        hsv = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
-        mask = hsv_mask(hsv, self.cfg.marker_hsv)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self._kernel_3)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self._kernel_5)
+        mask = self._marker_mask(frame_bgr)
 
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         candidates = []
@@ -303,10 +313,7 @@ class VisionPipeline:
             return None, mask
 
         ordered = order_corners_tl_tr_br_bl(np.array([[c[1], c[2]] for c in distinct], dtype=np.float32))
-        # Reject degenerate/tiny quads (e.g. fragments on one object) before computing H
-        edges = [float(np.linalg.norm(ordered[(i + 1) % 4] - ordered[i])) for i in range(4)]
-        quad_area = float(cv2.contourArea(ordered))
-        if min(edges) < 60.0 or quad_area < 5000.0 or not cv2.isContourConvex(ordered):
+        if not self._valid_quad(ordered):
             return None, mask
         return ordered, mask
 
@@ -348,12 +355,7 @@ class VisionPipeline:
                 y1 = min(h_img, int(round(py)) + roi_half_px)
                 if (x1 - x0) < 16 or (y1 - y0) < 16:
                     continue
-                patch = frame_bgr[y0:y1, x0:x1]
-                blurred = cv2.GaussianBlur(patch, (5, 5), 0)
-                hsv = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
-                mask = hsv_mask(hsv, hsv_cfg)
-                mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self._kernel_3)
-                mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self._kernel_5)
+                mask = self._marker_mask(frame_bgr[y0:y1, x0:x1])
                 contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                 best_pt: Optional[Tuple[float, float]] = None
                 best_area = -1.0
@@ -373,9 +375,7 @@ class VisionPipeline:
 
             if n_ok == 4:
                 ordered = order_corners_tl_tr_br_bl(found_pts)
-                edges = [float(np.linalg.norm(ordered[(i + 1) % 4] - ordered[i])) for i in range(4)]
-                quad_area = float(cv2.contourArea(ordered))
-                if min(edges) >= 60.0 and quad_area >= 5000.0 and cv2.isContourConvex(ordered):
+                if self._valid_quad(ordered):
                     self.compute_homography(ordered, persist=False)
                     return True, 4
 

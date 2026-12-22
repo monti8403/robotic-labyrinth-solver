@@ -1,6 +1,6 @@
-"""Center-Corridor Cost-Weighted A* Path Planner & Line-of-Sight Waypoint Pruning.
+"""Path planning on the inflated grid: goal-rooted direction field and center-corridor A*.
 
-Mathematical formulation (fixing Delivery 2 Eq. 5):
+DirectionField drives Relative mode. plan_centerline_astar serves the carrot and waypoint trackers:
     g(n) = g(parent) + d(parent, n) + w_dist * (1 / (1 + D(n)))
     f(n) = g(n) + h(n),   with h(n) = ||n - n_goal||_2
 

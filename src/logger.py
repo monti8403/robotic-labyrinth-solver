@@ -1,4 +1,4 @@
-"""Real experimental CSV latency and closed-loop telemetry profiler for Delivery 3.
+"""Real experimental CSV latency and closed-loop telemetry profiler.
 
 Timing column definitions (PC clock):
 - t_s: reader-thread cap.read() start relative to run start (t_s + t_capture_ms/1000 = frame arrival in PC RAM)
@@ -49,7 +49,7 @@ CSV_COLUMNS = [
     "roll_cmd_deg",
     "pitch_cmd_deg",
     "failsafe",
-    # Self-describing run metadata (Enrico Instruction 0 + goal/trim reproducibility)
+    # Self-describing run metadata (controller settings, goal and trim)
     "controller_mode",
     "use_carrot",
     "kp",

@@ -252,7 +252,7 @@ class DecoupledDualPID:
 
     def sync_from_config(self) -> None:
         """Sync live-edited ControlConfig mode, gains, and backlash parameters into runtime objects."""
-        mode = str(getattr(self.cfg, "controller_mode", "classic_pid"))
+        mode = self.cfg.controller_mode
         use_smooth = mode in ("smooth_pid", "cascade_vel")
         bleed = 0.25 if mode == "smooth_pid" else 1.0
         eff_ramp = max(1.2, float(self.cfg.backlash_ramp_deg)) if use_smooth else float(self.cfg.backlash_ramp_deg)
@@ -384,9 +384,9 @@ class DecoupledDualPID:
         k_vel = max(1e-4, self.cfg.kd)
         k_ivel = max(0.0, self.cfg.ki)
         v_max = max(10.0, float(self.cfg.cascade_v_max_mm_s))
-        pf_on = bool(getattr(self.cfg, "path_frame_control", False))
-        # Honor Enrico spec: stiction_ff = 0 when path_frame_control is active (incl. goal brake zone!)
-        stiction_ff = 0.0 if pf_on else max(0.0, float(getattr(self.cfg, "stiction_ff_deg", 0.0)))
+        pf_on = self.cfg.path_frame_control
+        # No static-friction kick while path_frame_control is active, goal brake zone included
+        stiction_ff = 0.0 if pf_on else max(0.0, float(self.cfg.stiction_ff_deg))
         lim = abs(self.cfg.tilt_max_deg)
         # Keep goal-brake / 2D fallback integral calm (<= 350) when path_frame uses high IntLim for stalls
         int_lim = min(abs(self.cfg.integral_limit), 350.0) if pf_on else abs(self.cfg.integral_limit)
@@ -495,7 +495,7 @@ class DecoupledDualPID:
         cfg = self.cfg
         eps = 1e-12
         # Relative mode changes the pulse direction instead of giving up.
-        max_fail = 0 if cfg.relative_mode else max(0, int(getattr(cfg, "unstick_max_failures", 0)))
+        max_fail = 0 if cfg.relative_mode else max(0, int(cfg.unstick_max_failures))
         if self.unstick_limit_hit:
             if self._unstick_anchor is not None and math.dist(pos, self._unstick_anchor) > cfg.unstick_release_mm:
                 self.unstick_limit_hit = False
@@ -557,7 +557,7 @@ class DecoupledDualPID:
         pos_xy_mm: Tuple[float, float],
         allow_unstick: bool,
     ) -> Tuple[float, float, float, float]:
-        """Path-frame velocity cascade (Enrico follow-up 2):
+        """Path-frame velocity cascade:
         - Reduces forward drive to zero at overspeed and coasts briefly after a rebound.
         - Uses rolling_ff_deg instead of standstill kick (stiction_ff=0)
         - Silences transverse axis inside ±cross_deadband_mm on straight corridors
@@ -577,9 +577,9 @@ class DecoupledDualPID:
         k_vel = max(1e-4, self.cfg.kd)
         k_ivel = max(0.0, self.cfg.ki)
         v_max = max(10.0, float(self.cfg.cascade_v_max_mm_s))
-        v_min = max(0.0, min(v_max, float(getattr(self.cfg, "v_min_mm_s", 20.0))))
-        rolling_ff = float(getattr(self.cfg, "rolling_ff_deg", 0.0))
-        cross_db = max(0.0, float(getattr(self.cfg, "cross_deadband_mm", 4.0)))
+        v_min = max(0.0, min(v_max, float(self.cfg.v_min_mm_s)))
+        rolling_ff = float(self.cfg.rolling_ff_deg)
+        cross_db = max(0.0, float(self.cfg.cross_deadband_mm))
         lim = abs(self.cfg.tilt_max_deg)
         int_lim = abs(self.cfg.integral_limit)
         db = max(0.0, float(self.cfg.integral_deadband_mm))
@@ -635,7 +635,7 @@ class DecoupledDualPID:
         else:
             # No reverse drive up to overspeed_brake_mm_s (preserves backlash & rebound coast);
             # apply gentle capped braking only on runaway breakaway shots.
-            brake_v = max(20.0, float(getattr(self.cfg, "overspeed_brake_mm_s", 140.0)))
+            brake_v = max(20.0, float(self.cfg.overspeed_brake_mm_s))
             lo_lim = -min(1.5, 0.015 * (v_along - brake_v)) if v_along > brake_v else 0.0
             if not hold_along_integral and (
                 lo_lim <= u_unsat <= lim or (u_unsat > lim and ev_along < 0.0) or (u_unsat < lo_lim and ev_along > 0.0)
@@ -659,7 +659,7 @@ class DecoupledDualPID:
                 self._vel_int_cross *= 0.25
             self._prev_ev_cross = ev_cross
             freeze_cross = (
-                bool(self.cfg.unstick_pulses) or int(getattr(self.cfg, "unstick_max_failures", 0)) > 0
+                bool(self.cfg.unstick_pulses) or int(self.cfg.unstick_max_failures) > 0
             ) and (math.hypot(vx, vy) < 5.0 or bool(self.unstick_state))
             ev_c_int = ev_cross if (abs(e_cross) >= db and not freeze_cross) else 0.0
             prop_c = max(-int_lim, min(int_lim, self._vel_int_cross + ev_c_int * dt_s))
@@ -687,15 +687,15 @@ class DecoupledDualPID:
     ) -> ControlOutput:
         ex = target_xy_mm[0] - pos_xy_mm[0]
         ey = target_xy_mm[1] - pos_xy_mm[1]
-        mode = str(getattr(self.cfg, "controller_mode", "classic_pid"))
+        mode = self.cfg.controller_mode
         use_pf = (
             mode == "cascade_vel"
-            and bool(getattr(self.cfg, "path_frame_control", False))
+            and self.cfg.path_frame_control
             and path_tangent is not None
             and has_path_los
             and (
                 remaining_path_mm is None
-                or remaining_path_mm > float(getattr(self.cfg, "goal_brake_zone_mm", 35.0))
+                or remaining_path_mm > float(self.cfg.goal_brake_zone_mm)
             )
         )
         pulse_eligible = use_pf and self.cfg.unstick_pulses and allow_unstick
@@ -712,23 +712,17 @@ class DecoupledDualPID:
         elif mode == "cascade_vel":
             self._reset_path_frame()
             ux, uy = self._update_cascade_vel(ex, ey, vel_xy_mm_s[0], vel_xy_mm_s[1], dt_s)
-            if path_tangent is not None:
-                tn = math.hypot(path_tangent[0], path_tangent[1])
-                tx, ty = (path_tangent[0] / tn, path_tangent[1] / tn) if tn > 1e-9 else (1.0, 0.0)
-                u_along = ux * tx + uy * ty
-                u_cross = ux * (-ty) + uy * tx
-            else:
-                u_along, u_cross = 0.0, 0.0
         else:
             ux = self.pid_x.update(ex, vel_xy_mm_s[0], dt_s)
             uy = self.pid_y.update(ey, vel_xy_mm_s[1], dt_s)
+
+        if not use_pf:
+            u_along, u_cross = 0.0, 0.0
             if path_tangent is not None:
                 tn = math.hypot(path_tangent[0], path_tangent[1])
                 tx, ty = (path_tangent[0] / tn, path_tangent[1] / tn) if tn > 1e-9 else (1.0, 0.0)
                 u_along = ux * tx + uy * ty
                 u_cross = ux * (-ty) + uy * tx
-            else:
-                u_along, u_cross = 0.0, 0.0
 
         roll_ref, pitch_ref = axes_to_tilt(ux, uy, self.cfg.invert_x, self.cfg.invert_y, self.cfg.swap_xy)
         base_roll = self.backlash_roll.apply(roll_ref + self.cfg.roll_trim_deg)

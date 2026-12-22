@@ -222,6 +222,7 @@ class CalibrationTab:
         # HSV Range Sliders Card
         self.hsv_card = Card(self.side.body, "HSV Thresholds")
         self.hsv_vars: Dict[str, tk.IntVar] = {}
+        self.hsv_labels: Dict[str, tk.Label] = {}
         for key, label, hi in (
             ("h_low", "H Low", 179),
             ("h_high", "H High", 179),
@@ -253,11 +254,11 @@ class CalibrationTab:
                 highlightthickness=0,
                 activebackground=THEME["accent"],
                 sliderlength=14,
-                command=lambda v, l=val_lbl: self._on_hsv_changed(v, l),
+                command=lambda v, lbl=val_lbl: self._on_hsv_changed(v, lbl),
             )
             scale.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=4)
             self.hsv_vars[key] = var
-            setattr(var, "_lbl", val_lbl)
+            self.hsv_labels[key] = val_lbl
 
         LegendCard(
             self.side.body,
@@ -270,7 +271,7 @@ class CalibrationTab:
             shortcut_items=(
                 ("1 / 2 / 3 / 4", "Markers / Ball / Wall HSV / Maze"),
                 ("a / m", "Auto H / Manual 4-Click H"),
-                ("s", "Save config to system_config.json"),
+                ("s", "Save the active config file"),
                 ("SPACE", "Emergency STOP PWM (global)"),
             ),
         )
@@ -348,7 +349,7 @@ class CalibrationTab:
             for k in ("h_low", "h_high", "s_low", "s_high", "v_low", "v_high"):
                 val = int(getattr(hcfg, k))
                 self.hsv_vars[k].set(val)
-                getattr(self.hsv_vars[k], "_lbl").configure(text=str(val))
+                self.hsv_labels[k].configure(text=str(val))
         finally:
             self._suppress_slider_cb = False
 
@@ -535,6 +536,15 @@ class CalibrationTab:
             return True
         return False
 
+    def _no_homography_preview(self) -> np.ndarray:
+        preview = np.zeros((320, 500, 3), dtype=np.uint8)
+        cv2.putText(
+            preview, "Calibrate Homography first ('a' or 'm')", (25, 160),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 180, 255), 2,
+        )
+        self.mask_pane.set_subtitle("No Homography")
+        return preview
+
     def render(self, frame: Optional[np.ndarray], fps_ema: float) -> None:
         if frame is not None:
             self.latest_frame = frame
@@ -597,12 +607,7 @@ class CalibrationTab:
                 preview = cv2.addWeighted(preview, 0.75, tint, 0.35, 0)
                 self.mask_pane.set_subtitle("Wall HSV Overlay")
             else:
-                preview = np.zeros((320, 500, 3), dtype=np.uint8)
-                cv2.putText(
-                    preview, "Calibrate Homography first ('a' or 'm')", (25, 160),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 180, 255), 2,
-                )
-                self.mask_pane.set_subtitle("No Homography")
+                preview = self._no_homography_preview()
         else:
             if self.vision.H is not None:
                 rect = self.vision.rectify(src)
@@ -630,12 +635,7 @@ class CalibrationTab:
                     sub = "hsv walls"
                 self.mask_pane.set_subtitle(sub)
             else:
-                preview = np.zeros((320, 500, 3), dtype=np.uint8)
-                cv2.putText(
-                    preview, "Calibrate Homography first ('a' or 'm')", (25, 160),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 180, 255), 2,
-                )
-                self.mask_pane.set_subtitle("No Homography")
+                preview = self._no_homography_preview()
 
         self.raw_pane.set_subtitle(
             f"CLICK CORNER {len(self.manual_pts) + 1}/4" if self.manual_mode else f"FPS {fps_ema:.1f} | Markers {n_markers}/4"
