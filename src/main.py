@@ -1,53 +1,47 @@
-"""Main real-time closed-loop labyrinth solver dashboard with debug overlays,
-failsafe watchdog, operational controls, and experimental CSV latency profiling.
+"""Labyrinth Studio: closed-loop maze solver with a Run screen and a Vision screen.
 
 Usage:
-    python -m src.main --camera 1 --dry-run
-    python -m src.main --camera 1 --backend enrico --port COM7
+    Labyrinth_Studio.bat                         (double click)
+    python -m src.main --config config/phone_config.json
+    python -m src.main --dry-run --camera 1      (no ESP32, USB webcam)
 """
 
 from __future__ import annotations
 
 import argparse
-import math
+import ctypes
+import queue
+import sys
+import threading
 import time
 import tkinter as tk
+import traceback
 from pathlib import Path
-from tkinter import ttk
-from typing import Any, List, Optional, Tuple
+from typing import Any, Callable, Optional
 
+import customtkinter as ctk
 import cv2
 import numpy as np
+from serial import SerialException
 
-from .actuator import EnricoESP32Actuator, create_actuator
+from . import theme
+from .actuator import EnricoESP32Actuator, connect_actuator
 from .config import DEFAULT_CONFIG_PATH, SystemConfig
 from .control import PlateDrive
 from .logger import RunLogger
 from .relative import GOAL_RADIUS_MM, RelativeController
-from .ui_calibration import CalibrationTab, count_marker_candidates
-from .ui_tk import (
-    THEME,
-    Card,
-    LegendCard,
-    ScrollableSidePanel,
-    StatusBanner,
-    TelemetryGrid,
-    ThreadedCamera,
-    VideoPane,
-    configure_notebook_style,
-    configure_root,
-    make_button,
-    make_checkbutton,
-    make_paned,
-    present_window,
-)
-from .vision import (
-    BallJumpGate,
-    MazeMap,
-    SteadyStateKalmanFilter,
-    VisionPipeline,
-    step_ball_filter,
-)
+from .ui_run import RunScreen, RunState
+from .ui_tk import ThreadedCamera
+from .ui_vision import VisionScreen, count_marker_candidates
+from .vision import BallJumpGate, MazeMap, SteadyStateKalmanFilter, VisionPipeline, step_ball_filter
+
+BORDER_MARGIN_MM = 5.0
+BOARD_REDRAW_S = 1.0 / 30.0
+VISION_REDRAW_S = 1.0 / 20.0
+ACK_TIMEOUT_S = 0.060  # next command waits for the ESP32 acknowledgement, at most this long
+FRAME_GAP_S = 0.1  # a longer gap without images stops the run
+CAMERA_LOST_S = 3.0
+LOG_PATH = Path(__file__).resolve().parents[1] / "logs" / "studio.log"
 
 
 def open_camera(cfg: SystemConfig, camera_override: Optional[int] = None) -> cv2.VideoCapture:
@@ -100,755 +94,491 @@ def open_video_source(cfg: SystemConfig, camera_override: Optional[int] = None) 
     return open_camera(cfg, camera_override)
 
 
-BORDER_MARGIN_MM = 5.0
-
-
 def is_in_geofence(x_mm: float, y_mm: float, width_mm: float, height_mm: float) -> bool:
     """Return whether the ball is inside the board's safe border."""
     return (BORDER_MARGIN_MM <= x_mm <= width_mm - BORDER_MARGIN_MM
             and BORDER_MARGIN_MM <= y_mm <= height_mm - BORDER_MARGIN_MM)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Autonomous Robotic Labyrinth Solver (Closed-Loop)")
-    parser.add_argument("--config", type=str, default=str(DEFAULT_CONFIG_PATH))
-    parser.add_argument("--camera", type=int, default=None)
-    parser.add_argument("--phone", type=str, default=None, help="iMuninn phone target: 'usb' or IP address")
-    parser.add_argument("--phone-format", type=str, default=None, help="iMuninn format WxH@fps, e.g. 1440x1080@60")
-    parser.add_argument("--backend", type=str, default=None, choices=["enrico", "zephyr", "mock"])
-    parser.add_argument("--port", type=str, default=None)
-    parser.add_argument("--dry-run", action="store_true", help="Force MockActuator (no serial hardware)")
-    parser.add_argument("--calibrate", action="store_true", help="Open directly on Tab 1 (Vision & Maze Calibration)")
-    args = parser.parse_args()
+class Studio:
+    """The window and the control loop. The loop runs in the Tk main thread, one step for each camera frame."""
 
-    cfg = SystemConfig.load(args.config)
-    if args.camera is not None:
-        cfg.camera.source = "webcam"
-        cfg.camera.index = args.camera
-    elif args.phone is not None:
-        if args.phone.lower() == "usb":
-            cfg.camera.source = "phone_usb"
+    def __init__(self, root: ctk.CTk, args: argparse.Namespace, cfg: SystemConfig) -> None:
+        self.root, self.args, self.cfg = root, args, cfg
+        self.backend = "mock" if args.dry_run else (args.backend or cfg.actuator.backend)
+        self.vision = VisionPipeline(cfg)
+        if cfg.board.dynamic_homography:
+            self.vision.forget_board()  # find the markers again: the camera may have moved since the last session
+        self.jump_gate = BallJumpGate(max_jump_mm=cfg.filter.max_jump_mm)
+        self.kalman = SteadyStateKalmanFilter(cfg.filter.kalman_sigma_r_mm, cfg.filter.kalman_sigma_a_mm_s2)
+        self.drive = PlateDrive(cfg.control)
+        self.relative = RelativeController(self.drive)
+        self.logger = RunLogger(Path(args.config).resolve().parent.parent / "logs", f"closedloop_{self.backend}")
+
+        self.camera: Optional[ThreadedCamera] = None
+        self.actuator: Any = None
+        self.state = RunState()
+        self._events: queue.Queue = queue.Queue()
+        self._camera_opening = self._reopen_camera = False
+
+        self.maze: Optional[MazeMap] = None
+        self.frame: Optional[np.ndarray] = None
+        self.top: Optional[np.ndarray] = None
+        self.ball = self.velocity = (0.0, 0.0)
+        self.frame_seq = -1
+        self.t_start = self.t_frame = self.t_ball = self.t_markers = time.perf_counter()
+        self.t_capture: Optional[float] = None
+        self.t_input = self.t_start  # start of the capture that gave the latest ball position
+        self.t_drawn = 0.0
+
+        self.seq = 0
+        self.waiting_seq: Optional[int] = None
+        self.t_sent = 0.0
+        self.last_sent: Optional[tuple[float, float]] = None
+        self.ack_ms = -1.0
+
+        self._build()
+        self.connect_camera()
+        self.connect_board()
+
+    # Window
+
+    def _build(self) -> None:
+        self.root.title("Labyrinth Solver")
+        self.root.configure(fg_color=theme.BG)
+        screen = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        if sys.platform == "win32":  # Tk keeps the size read before the window became DPI aware
+            screen = tuple(map(ctypes.windll.user32.GetSystemMetrics, (0, 1)))
+        scale = self.root._get_window_scaling()
+        width, height = min(1280, int(screen[0] / scale) - 40), min(800, int(screen[1] / scale) - 100)
+        self.root.geometry(f"{width}x{height}+{int(screen[0] - width * scale) // 2}+20")
+        self.root.minsize(min(980, width), min(660, height))
+        header = ctk.CTkFrame(self.root, fg_color=theme.PANEL, corner_radius=0, height=60)
+        header.pack(fill="x")
+        header.pack_propagate(False)
+        theme.label(header, "Labyrinth Solver", 17, True).pack(side="left", padx=(20, 28))
+        self.tabs = theme.segmented(header, ["Run", "Vision"], self.show_screen, width=200, height=34,
+                                    dynamic_resizing=False)
+        self.tabs.pack(side="left")
+        self.links = {}
+        for name in ("ESP32", "Camera"):
+            box = ctk.CTkFrame(header, fg_color="transparent")
+            box.pack(side="right", padx=(0, 20))
+            dot = theme.label(box, "●", 12, color=theme.FAINT)
+            dot.pack(side="left", padx=(0, 6))
+            text = "Simulated board" if name == "ESP32" and self.backend == "mock" else name
+            theme.label(box, text, color=theme.MUTED).pack(side="left")
+            self.links[name] = dot
+        theme.rule(self.root).pack(fill="x")
+
+        body = ctk.CTkFrame(self.root, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=20, pady=20)
+        self.run_screen = RunScreen(
+            body, speed=self.cfg.control.relative_speed_mm_s, on_arm=self.toggle_arm, on_stop=self.stop,
+            on_calibrate=lambda: self.start_or_cancel(calibrate=True), on_run=lambda: self.start_or_cancel(),
+            on_rescan=self.rescan_walls, on_retry=self.retry, on_speed=self.set_speed, on_place=self.place,
+        )
+        self.vision_screen = VisionScreen(
+            body, self.vision, on_change=self.forget_walls, on_save=self.save, on_locate=self.locate_board,
+            on_reconnect=self.connect_camera, on_lock=self.lock_camera,
+        )
+        self.screen = "Vision" if self.args.calibrate else "Run"
+        self.tabs.set(self.screen)
+        self._pack_screen()
+        self.root.protocol("WM_DELETE_WINDOW", self.root.quit)
+        self.root.bind("<KeyPress-space>", lambda _e: self.stop())
+
+    def _pack_screen(self) -> None:
+        shown, hidden = ((self.run_screen, self.vision_screen) if self.screen == "Run" else
+                         (self.vision_screen, self.run_screen))
+        hidden.pack_forget()
+        shown.pack(fill="both", expand=True)
+        self.t_drawn = 0.0
+
+    def show_screen(self, name: str) -> None:
+        self.screen = name
+        if name == "Vision":
+            self.stop()
+        self._pack_screen()
+
+    def notify(self, text: str = "", tone: str = "idle") -> None:
+        self.state.notice, self.state.notice_tone = text, tone
+        if text:
+            print("[INFO] " + text.replace("\n", " "))
+
+    # Connections: opened in a thread, so the window never freezes
+
+    def _open(self, name: str, work: Callable[[], Any]) -> None:
+        def worker() -> None:
+            try:
+                self._events.put((name, work(), None))
+            except Exception as exc:
+                self._events.put((name, None, exc))
+
+        threading.Thread(target=worker, name=f"open-{name}", daemon=True).start()
+
+    def connect_camera(self) -> None:
+        self.stop()
+        if self._camera_opening:
+            self._reopen_camera = True  # the chosen source may have changed: open again when this attempt ends
+            return
+        self._camera_opening = True
+        old, self.camera = self.camera, None
+        self.state.camera, self.state.located = "connecting", False
+        self.frame = self.top = self.t_capture = None
+        self.frame_seq = -1
+        self.vision_screen.lock.deselect()
+        if self.cfg.board.dynamic_homography:
+            self.vision.forget_board()
+        self.forget_walls()
+
+        def work() -> Any:
+            if old is not None:
+                old.stop_and_release()
+            return open_video_source(self.cfg, self.args.camera if self.cfg.camera.source == "webcam" else None)
+
+        self._open("camera", work)
+
+    def connect_board(self) -> None:
+        self.state.board = "connecting"
+        port = self.args.port or self.cfg.actuator.port
+        self._open("board", lambda: connect_actuator(self.backend, port, self.cfg.actuator.baud))
+
+    def retry(self) -> None:
+        if self.state.camera == "missing":
+            self.connect_camera()
+        if self.state.board == "missing":
+            self.connect_board()
+
+    def _connected(self, name: str, result: Any, error: Optional[Exception]) -> None:
+        if name == "camera":
+            self._camera_opening = False
+            if self._reopen_camera:
+                self._reopen_camera = False
+                if result is not None:
+                    result.release()
+                self.connect_camera()
+                return
+            if error is None:
+                self.camera = ThreadedCamera(result)
+                self.t_frame = time.perf_counter()
+            self.state.camera, self.state.camera_error = ("ok", "") if error is None else ("missing", str(error))
         else:
-            cfg.camera.source = "phone_wifi"
-            cfg.camera.phone_address = args.phone
-    if args.phone_format is not None:
-        cfg.camera.phone_format = args.phone_format
-    backend = "mock" if args.dry_run else (args.backend or cfg.actuator.backend)
-    port = args.port or cfg.actuator.port
+            self.actuator = result
+            self.state.board, self.state.board_error = ("ok", "") if error is None else ("missing", str(error))
+        print(f"[INFO] {name}: {'connected' if error is None else error}")
 
-    vision = VisionPipeline(cfg)
-    jump_gate = BallJumpGate(max_jump_mm=cfg.filter.max_jump_mm)
-
-    kalman = SteadyStateKalmanFilter(cfg.filter.kalman_sigma_r_mm, cfg.filter.kalman_sigma_a_mm_s2)
-    drive = PlateDrive(cfg.control)
-    relative = RelativeController(drive)
-    actuator = create_actuator(backend=backend, port=port, baud=cfg.actuator.baud)
-
-    logs_dir = Path(args.config).resolve().parent.parent / "logs"
-    logger = RunLogger(logs_dir=logs_dir, prefix=f"closedloop_{backend}")
-
-    if backend != "mock":
-        print(f"[INFO] Connecting actuator '{backend}' on {port}...")
-        actuator.connect()
-        print("[INFO] Actuator connected (starts PWM OFF; press 'r' to arm, 'd'/SPACE to stop PWM).")
-
-    print(f"[INFO] Opening camera source={cfg.camera.source} (backend={backend}, port={port})...")
-    cam_holder: List[Optional[ThreadedCamera]] = [ThreadedCamera(open_video_source(cfg, args.camera))]
-
-    maze_map: Optional[MazeMap] = None
-    cached_wall_tint: Optional[np.ndarray] = None
-    vision_dirty = False
-
-    pwm_active = False
-    control_active = False
-    last_ball_seen_t = time.perf_counter()
-    seq_counter = 0
-    goal_mm = float(cfg.planner.goal_xy_mm[0]), float(cfg.planner.goal_xy_mm[1])
-    latest_frame: Optional[np.ndarray] = None
-    latest_rect: Optional[np.ndarray] = None
-    last_frame_seq = -1
-    ui_dirty = False
-
-    last_ball_found = False
-    last_fx = 0.0
-    last_fy = 0.0
-    last_vx = 0.0
-    last_vy = 0.0
-    last_roll_cmd, last_pitch_cmd = drive.neutral_tilt()
-    last_cap_ms = 0.0
-    last_proc_ms = 0.0
-    last_ack_rtt_ms = -1.0
-    last_fps = 0.0
-    last_failsafe = 0
-    last_geofence_tripped = False
-    last_dyn_h_status = "STATIC"
-    solver_toast_text = ""
-    solver_toast_tone = "accent"
-    solver_toast_until = 0.0
-
-    root = tk.Tk()
-    configure_root(root, f"Robotic Labyrinth Studio ({backend}:{port})", "1380x860", (920, 600), defer_show=True)
-    configure_notebook_style(root)
-
-    notebook = ttk.Notebook(root, style="Dark.TNotebook")
-    notebook.pack(fill=tk.BOTH, expand=True)
-    calib_frame = tk.Frame(notebook, bg=THEME["bg"])
-    solver_frame = tk.Frame(notebook, bg=THEME["bg"])
-    notebook.add(calib_frame, text="  1. Calibration (Vision & Maze)  ")
-    notebook.add(solver_frame, text="  2. Solver (M4 Maze)  ")
-
-    paned = make_paned(solver_frame, orient=tk.HORIZONTAL)
-    paned.pack(fill=tk.BOTH, expand=True)
-
-    dyn_h_var = tk.BooleanVar(value=cfg.board.dynamic_homography)
-    relative_speed_var = tk.StringVar(value=str(cfg.control.relative_speed_mm_s))
-
-    def _solver_toast(text: str, tone: str = "accent", duration_s: float = 3.0) -> None:
-        nonlocal solver_toast_text, solver_toast_tone, solver_toast_until, ui_dirty
-        solver_toast_text = text
-        solver_toast_tone = tone
-        solver_toast_until = time.perf_counter() + duration_s
-        ui_dirty = True
-
-    def _invalidate_maze() -> None:
-        nonlocal maze_map, cached_wall_tint, ui_dirty
-        cancel_relative()
-        maze_map = None
-        cached_wall_tint = None
-        ui_dirty = True
-
-    def _on_calib_vision_changed() -> None:
-        nonlocal vision_dirty
-        vision_dirty = True
-
-    def _save_all_config() -> None:
-        cfg.save(args.config)
-        print(f"[SAVED] Configuration saved to {args.config}")
-        _solver_toast("CONFIG SAVED", "green", 2.5)
-
-    def _cache_wall_overlay(m: MazeMap) -> None:
-        nonlocal cached_wall_tint
-        h_px, w_px = m.walls_bin_px.shape[:2]
-        wall_tint = np.zeros((h_px, w_px, 3), dtype=np.uint8)
-        wall_tint[m.walls_bin_px > 0] = (0, 0, 180)
-        cached_wall_tint = wall_tint
-
-    def render_hud_and_ui() -> None:
-        mode_tag = f"RELATIVE | {relative.phase}"
-        if latest_rect is not None:
-            hud = latest_rect.copy()
-            if cached_wall_tint is not None:
-                hud = cv2.addWeighted(hud, 0.85, cached_wall_tint, 0.35, 0)
-
-            ppm = cfg.board.px_per_mm
-            gm_px = int(round(BORDER_MARGIN_MM * ppm))
-            cv2.rectangle(
-                hud,
-                (gm_px, gm_px),
-                (cfg.board.rectified_w_px - 1 - gm_px, cfg.board.rectified_h_px - 1 - gm_px),
-                (0, 200, 255),
-                1,
-            )
-            cv2.circle(hud, tuple(round(v * ppm) for v in goal_mm), round(GOAL_RADIUS_MM * ppm), (0, 255, 255), 1)
-            if cfg.control.relative_start_xy_mm is not None:
-                cv2.drawMarker(hud, tuple(round(v * ppm) for v in cfg.control.relative_start_xy_mm), (255, 180, 0))
-            if relative.aim_xy is not None:
-                cv2.line(hud, (round(last_fx * ppm), round(last_fy * ppm)),
-                         tuple(round(v * ppm) for v in relative.aim_xy), (255, 200, 0), 2)
-
-            gx, gy = int(round(goal_mm[0] * ppm)), int(round(goal_mm[1] * ppm))
-            cv2.drawMarker(hud, (gx, gy), (255, 0, 255), cv2.MARKER_STAR, 14, 2)
-            if last_ball_found:
-                bx, by = int(round(last_fx * ppm)), int(round(last_fy * ppm))
-                cv2.circle(hud, (bx, by), 7, (0, 255, 0), 2)
-                cv2.arrowedLine(hud, (bx, by), (int(bx + last_vx * 0.15), int(by + last_vy * 0.15)), (0, 255, 0), 2)
-
-            video_pane.set_subtitle(f"{cfg.board.width_mm:.0f}x{cfg.board.height_mm:.0f} mm | {last_fps:.1f} FPS")
-            video_pane.update_frame(hud)
-
-        now = time.perf_counter()
-        status = "PWM OFF" if not pwm_active else ("ACTIVE" if control_active else "HOLD")
-        if last_geofence_tripped:
-            status += " [GEOFENCE]"
-        elif last_failsafe:
-            status += " [FAILSAFE]"
-        elif relative.phase == "Goal reached":
-            status += " [GOAL]"
-
-        if now < solver_toast_until and solver_toast_text:
-            banner.set(f"{status} | {solver_toast_text}", solver_toast_tone)
-        else:
-            tone = "muted" if not pwm_active else ("red" if last_failsafe else ("green" if control_active else "accent"))
-            banner.set(status, tone)
-
-        telemetry.set("FPS", f"{last_fps:.1f}")
-        telemetry.set("Capture Wait", f"{last_cap_ms:.1f} ms")
-        telemetry.set("PC Processing", f"{last_proc_ms:.2f} ms")
-        telemetry.set("ACK RTT", f"{last_ack_rtt_ms:.1f} ms" if last_ack_rtt_ms >= 0 else "--")
-        telemetry.set("Command (R / P)", f"{last_roll_cmd:+.2f}° / {last_pitch_cmd:+.2f}°")
-        telemetry.set("Trim (R / P)", f"{cfg.control.roll_trim_deg:+.2f}° / {cfg.control.pitch_trim_deg:+.2f}°")
-        telemetry.set("Ball (x, y)", f"{last_fx:.1f}, {last_fy:.1f} mm" if last_ball_found else "NOT FOUND")
-        telemetry.set("Velocity", f"{last_vx:+.1f}, {last_vy:+.1f} mm/s" if last_ball_found else "--")
-        telemetry.set("Dynamic H", last_dyn_h_status)
-        pulse = ("Idle", "Pulse", "Observe")[drive.unstick_state]
-        telemetry.set("Unstick", f"{pulse} {drive.unstick_amp_deg:.1f}°" if drive.unstick_state else pulse)
-        telemetry.set("Solver Mode", mode_tag)
-        est = relative.estimator if drive.relative_level is not None else None
-        telemetry.set("Level / SD (R / P)", f"{tilt_text(drive.neutral_tilt())} / {tilt_text(est.sd)}" if est else "--")
-
-    def tilt_text(angles: Tuple[float, float]) -> str:
-        return f"{angles[0]:+.2f}° / {angles[1]:+.2f}°"
-
-    def on_board_click(ix: int, iy: int) -> None:
-        nonlocal goal_mm, ui_dirty
-        cancel_relative()
-        goal_mm = ix * cfg.board.mm_per_px, iy * cfg.board.mm_per_px
-        ui_dirty = True
-        if latest_rect is not None:
-            render_hud_and_ui()
-
-    def on_board_right_click(ix: int, iy: int) -> None:
-        cancel_relative()
-        cfg.control.relative_start_xy_mm = [ix * cfg.board.mm_per_px, iy * cfg.board.mm_per_px]
-        _solver_toast("START SET", "green")
-
-    video_pane = VideoPane(
-        paned,
-        "Rectified Closed-Loop View",
-        "Click board to set Goal",
-        on_click=on_board_click,
-        on_right_click=on_board_right_click,
-    )
-    side = ScrollableSidePanel(paned, width=390)
-    paned.add(video_pane, stretch="always", minsize=460)
-    paned.add(side, stretch="never", minsize=330)
-
-    banner = StatusBanner(side.body, "PWM OFF")
-    tel_card = Card(side.body, "Live Telemetry")
-    telemetry = TelemetryGrid(
-        tel_card.body,
-        [
-            "FPS",
-            "Capture Wait",
-            "PC Processing",
-            "ACK RTT",
-            "Command (R / P)",
-            "Trim (R / P)",
-            "Ball (x, y)",
-            "Velocity",
-            "Dynamic H",
-            "Unstick",
-            "Solver Mode",
-            "Level / SD (R / P)",
-        ],
-    )
-
-    def mark_dirty() -> None:
-        nonlocal ui_dirty
-        ui_dirty = True
-
-    def cancel_relative() -> None:
-        if relative.active:
-            relative.cancel()
-            send_tilt_command(drive.neutral_tilt(), time.perf_counter(), urgent=True)
-            mark_dirty()
-
-    def stop_pwm() -> None:
-        nonlocal pwm_active, control_active
-        pwm_active = False
-        control_active = False
-        if relative.active:
-            relative.cancel()
-        actuator.stop()
-        drive.reset()
-        kalman.reset()
-        jump_gate.reset()
-        mark_dirty()
-        print("[STOP PWM] Servos stopped / disarmed.")
-
-    def arm_or_pause() -> None:
-        nonlocal pwm_active, control_active, last_sent_command
-        if not pwm_active:
-            if actuator.enable():
-                pwm_active = True
-                control_active = True
-                last_sent_command = None
-                drive.reset()
-                kalman.reset()
-                jump_gate.reset()
-                mark_dirty()
-                print("[INFO] PWM ARMED & closed-loop control ACTIVE (press 'r' to pause in HOLD, 'd'/SPACE for PWM OFF).")
-            else:
-                _solver_toast("FAILED TO ENABLE ACTUATOR", "red", 3.0)
-                print("[WARN] Failed to enable actuator.")
-        elif control_active:
-            control_active = False
-            cancel_relative()
-            drive.reset()
-            kalman.reset()
-            jump_gate.reset()
-            mark_dirty()
-            print("[INFO] Closed-loop control PAUSED (HOLDING level trim with PWM ON).")
-        else:
-            control_active = True
-            drive.reset()
-            kalman.reset()
-            jump_gate.reset()
-            mark_dirty()
-            print("[INFO] Closed-loop control RESUMED.")
-
-    def reconnect_camera() -> Tuple[bool, str]:
-        nonlocal last_frame_seq, latest_frame, latest_rect, t_capture_prev
-        if pwm_active:
-            stop_pwm()
-        if cam_holder[0] is not None:
-            cam_holder[0].stop_and_release()
-            cam_holder[0] = None
-        last_frame_seq = -1
-        t_capture_prev = None
-        latest_frame = None
-        latest_rect = None
-        kalman.reset()
-        _invalidate_maze()
+    def _board_lost(self, error: Exception) -> None:
+        self.relative.cancel("Failsafe")
+        self.state.armed = False
+        self.state.board, self.state.board_error = "missing", "The USB connection was lost. Check the cable."
+        print(f"[WARN] ESP32: {error}")
+        actuator, self.actuator = self.actuator, None
         try:
-            new_cap = open_video_source(cfg, None)
-            cam_holder[0] = ThreadedCamera(new_cap)
-            is_phone = cfg.camera.source != "webcam"
-            calib_tab.sync_camera_ui(is_phone=is_phone, locked=False)
-            mark_dirty()
-            desc = f"{cfg.camera.source} {cfg.camera.phone_format if is_phone else cfg.camera.index}"
-            print(f"[INFO] Camera reconnected cleanly ({desc}).")
-            return True, f"CAM READY ({desc})"
+            actuator.close()
+        except OSError:
+            pass
+
+    def lock_camera(self, locked: bool) -> None:
+        source = getattr(self.camera, "_cap", None)
+        try:
+            ok, message = source.set_camera_locks(locked) if hasattr(source, "set_camera_locks") else (
+                False, "Only available with the iPhone.")
         except Exception as exc:
-            print(f"[WARN] Camera reconnect failed: {exc}")
-            calib_tab.sync_camera_ui(is_phone=False, locked=False)
-            mark_dirty()
-            return False, f"CAM ERR: {exc}"
+            ok, message = False, str(exc)
+        if not ok:
+            (self.vision_screen.lock.deselect if locked else self.vision_screen.lock.select)()
+        self.vision_screen.say("" if ok else message)
 
-    def toggle_phone_locks(locked: bool) -> Tuple[bool, str]:
-        cam = cam_holder[0]
-        if cam is None or not hasattr(cam._cap, "set_camera_locks"):
-            return False, "NO PHONE STREAM"
+    # Commands
+
+    def _reset_filters(self) -> None:
+        self.kalman.reset()
+        self.jump_gate.reset()
+
+    def stop(self) -> None:
+        """Turn the servos off."""
+        self.state.armed = False
+        if self.relative.active:
+            self.relative.cancel()
+        if self.actuator is not None:
+            self.actuator.stop()
+        self.drive.reset()
+        self._reset_filters()
+        self.notify()
+
+    def toggle_arm(self) -> None:
+        if self.state.armed:
+            self.stop()
+            return
+        self.notify()
+        if self.actuator is None:
+            return
         try:
-            return cam._cap.set_camera_locks(locked)
-        except Exception as exc:
-            return False, f"LOCK ERR: {exc}"
-
-    def recalibrate_h() -> None:
-        if latest_frame is None:
-            _solver_toast("NO CAMERA FRAME YET", "amber", 3.0)
+            armed = self.actuator.enable()
+        except SerialException as exc:
+            self._board_lost(exc)
             return
-        corners, mask = vision.detect_colored_markers(latest_frame)
-        if corners is not None:
-            vision.compute_homography(corners)
-            cfg.save(args.config)
-            _invalidate_maze()
-            _solver_toast("H UPDATED & SAVED", "green", 3.0)
-            print("[INFO] Homography updated & saved.")
+        if armed:
+            self.state.armed = True
+            self.last_sent = self.waiting_seq = None
+            self.drive.reset()
+            self._reset_filters()
         else:
-            n_found = count_marker_candidates(mask, cfg.marker_hsv)
-            _solver_toast(f"H FAILED ({n_found}/4 markers) — use Calibration tab", "amber", 4.0)
-            print(f"[WARN] Could not detect 4 valid colored markers ({n_found}/4 found). Use Tab 1 Calibration (4-Click H).")
+            self.notify("Servos did not arm\nCheck the servo power (SW1), then try again.", "error")
 
-    def resegment_maze() -> None:
-        nonlocal maze_map
-        if latest_rect is None:
+    def cancel(self) -> None:
+        if self.relative.active:
+            self.relative.cancel()
+            self.send(self.drive.neutral_tilt(), time.perf_counter(), urgent=True)
+
+    def start_or_cancel(self, calibrate: bool = False) -> None:
+        if self.relative.active:
+            self.cancel()
             return
-        cancel_relative()
-        maze_map = vision.segment_maze(latest_rect, mask_out_ball=True)
-        _cache_wall_overlay(maze_map)
-        mark_dirty()
-        _solver_toast(f"MAZE RE-SEGMENTED ({cfg.maze.wall_mode})", "accent", 2.5)
-        print(f"[INFO] Maze re-segmented (mode={cfg.maze.wall_mode}, Otsu={maze_map.otsu_threshold:.1f}).")
-
-    ctrl_card = Card(side.body, "Operational Controls")
-    r1 = tk.Frame(ctrl_card.body, bg=THEME["card"])
-    r1.pack(fill=tk.X, pady=(0, 4))
-    make_button(r1, "ARM / PAUSE (r)", arm_or_pause, bg=THEME["green_dark"], fg="#ECFDF5").pack(
-        side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4)
-    )
-    make_button(r1, "STOP PWM (d / SPACE)", stop_pwm, bg=THEME["red_dark"], fg="#FEF2F2").pack(
-        side=tk.LEFT, fill=tk.X, expand=True
-    )
-    r2 = tk.Frame(ctrl_card.body, bg=THEME["card"])
-    r2.pack(fill=tk.X, pady=(0, 4))
-    make_button(r2, "Recalibrate H (c)", recalibrate_h).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
-    reseg_btn = make_button(r2, "Re-segment Maze (m)", resegment_maze)
-    reseg_btn.pack(side=tk.LEFT, fill=tk.X, expand=True)
-
-    r3 = tk.Frame(ctrl_card.body, bg=THEME["card"])
-    r3.pack(fill=tk.X, pady=(0, 4))
-    make_button(r3, "Save Config (s)", _save_all_config, bg=THEME["accent"], fg="#0B1220").pack(
-        side=tk.LEFT, fill=tk.X, expand=True
-    )
-
-    def toggle_dyn_h() -> None:
-        cfg.board.dynamic_homography = bool(dyn_h_var.get())
-        mark_dirty()
-        _solver_toast("DYNAMIC H(t) ON" if cfg.board.dynamic_homography else "STATIC H0", "accent", 2.0)
-
-    def start_relative(toast: str, *, calibrate: bool = False) -> None:
-        nonlocal control_active
-        if not pwm_active or not last_ball_found or last_failsafe or maze_map is None:
-            _solver_toast("Arm PWM and place the ball in the open area", "amber")
+        s = self.state
+        start = self.ball if calibrate else self.cfg.control.relative_start_xy_mm
+        if not (s.armed and s.ball and self.maze is not None and start is not None):
             return
-        ball = (last_fx, last_fy)
-        start = ball if calibrate else cfg.control.relative_start_xy_mm
-        if start is None:
-            _solver_toast("Right-click the board to set the start", "amber")
+        self.notify()
+        if not self.relative.begin(self.t_input, self.ball, self.maze, self.cfg.board.width_mm, tuple(start),
+                                   self.ball if calibrate else tuple(self.cfg.planner.goal_xy_mm), self.last_sent,
+                                   calibrate=calibrate):
+            self.notify("Cannot start\n" + self.relative.message, "warn")
+
+    def set_speed(self, value: float) -> None:
+        self.cfg.control.relative_speed_mm_s = float(value)
+
+    def place(self, what: str, x_px: int, y_px: int) -> None:
+        if self.top is None:
             return
-        cancel_relative()
-        if relative.begin(last_capture_started, ball, maze_map, cfg.board.width_mm,
-                          tuple(start), ball if calibrate else goal_mm, last_sent_command,
-                          calibrate=calibrate):
-            control_active = True
-            _solver_toast(toast, "green")
+        self.cancel()
+        point = [round(v * self.cfg.board.mm_per_px, 2) for v in (x_px, y_px)]
+        if what == "start":
+            self.cfg.control.relative_start_xy_mm = point
         else:
-            _solver_toast(relative.message, "amber")
+            self.cfg.planner.goal_xy_mm = point
+        self.notify()
+        self._save_route()
+        self.t_drawn = 0.0
 
-    def apply_relative_speed(*_args) -> None:
-        try:
-            speed = float(relative_speed_var.get())
-        except ValueError:
+    def _save_route(self) -> None:
+        """Store start, goal and speed only: vision edits are saved with their own button."""
+        saved = SystemConfig.load(self.args.config)
+        now = (self.cfg.control.relative_start_xy_mm, self.cfg.planner.goal_xy_mm, self.cfg.control.relative_speed_mm_s)
+        if now != (saved.control.relative_start_xy_mm, saved.planner.goal_xy_mm, saved.control.relative_speed_mm_s):
+            saved.control.relative_start_xy_mm, saved.planner.goal_xy_mm, saved.control.relative_speed_mm_s = now
+            saved.save(self.args.config)
+
+    def save(self) -> None:
+        self.cfg.save(self.args.config)
+        self.vision_screen.say(f"Saved in {Path(self.args.config).name}")
+
+    def forget_walls(self) -> None:
+        """The walls are mapped again from the next frame."""
+        self.cancel()
+        self.maze = None
+
+    def rescan_walls(self) -> None:
+        self.forget_walls()
+        self.run_screen.hint.configure(text="Walls mapped again.")
+
+    def locate_board(self) -> None:
+        if self.frame is None:
             return
-        if math.isfinite(speed) and speed > 0:
-            cfg.control.relative_speed_mm_s = speed
+        corners, mask = self.vision.detect_colored_markers(self.frame)
+        if corners is None:
+            self.vision_screen.say(f"{count_marker_candidates(mask, self.cfg.marker_hsv)} of 4 markers visible")
+            return
+        self.vision.compute_homography(corners)
+        self.forget_walls()
+        self.vision_screen.say("Board located")
 
-    make_checkbutton(ctrl_card.body, "Dynamic H(t) per-frame tracking", dyn_h_var, toggle_dyn_h).pack(fill=tk.X)
-    rel_row = tk.Frame(ctrl_card.body, bg=THEME["card"])
-    rel_row.pack(fill=tk.X)
-    make_button(rel_row, "Calibrate level",
-                lambda: start_relative("CALIBRATING LEVEL", calibrate=True)).pack(side=tk.LEFT)
-    make_button(rel_row, "Start run", lambda: start_relative("RUN STARTED")).pack(side=tk.LEFT)
-    rel_row = tk.Frame(ctrl_card.body, bg=THEME["card"])
-    rel_row.pack(fill=tk.X)
-    tk.Label(rel_row, text="Speed (mm/s)", bg=THEME["card"], fg=THEME["fg"]).pack(side=tk.LEFT)
-    tk.Entry(rel_row, textvariable=relative_speed_var, width=6).pack(side=tk.LEFT)
-    relative_speed_var.trace_add("write", apply_relative_speed)
+    # Control loop
 
-    LegendCard(
-        side.body,
-        color_items=(
-            (THEME["green"], "Filtered ball centroid & velocity vector"),
-            ("#FACC15", "Goal radius / Geofence"),
-            (THEME["magenta"], "Goal target (Click anywhere on board to move)"),
-            (THEME["red"], "Segmented walls"),
-        ),
-        shortcut_items=(
-            ("r", "Arm PWM / Pause (HOLD level)"),
-            ("d / SPACE", "Emergency STOP PWM"),
-            ("Click", "Set Goal"),
-            ("c / m / s", "Recalibrate H / Re-segment / Save"),
-            ("q / ESC", "Quit & save CSV benchmark"),
-        ),
-    )
-
-    calib_tab = CalibrationTab(
-        calib_frame,
-        cfg=cfg,
-        vision=vision,
-        on_save=_save_all_config,
-        on_vision_changed=_on_calib_vision_changed,
-        on_reconnect_cam=reconnect_camera,
-        on_toggle_phone_locks=toggle_phone_locks,
-    )
-    calib_tab.sync_camera_ui(is_phone=(cfg.camera.source != "webcam"), locked=False)
-
-    # Start on Tab 1 (Calibration) if --calibrate or no H yet, else Tab 2 (Solver)
-    initial_tab = 0 if (args.calibrate or vision.H is None) else 1
-    notebook.select(initial_tab)
-
-    def active_tab_index() -> int:
-        try:
-            return int(notebook.index(notebook.select()))
-        except Exception:
-            return 1
-
-    def on_tab_changed(_event: tk.Event) -> None:  # type: ignore[type-arg]
-        nonlocal vision_dirty
-        idx = active_tab_index()
-        if idx == 0:
-            if pwm_active:
-                stop_pwm()
-            calib_tab.ui_dirty = True
-        else:
-            if vision_dirty:
-                vision_dirty = False
-                _invalidate_maze()
-            mark_dirty()
-
-    notebook.bind("<<NotebookTabChanged>>", on_tab_changed)
-
-    running = True
-    t_start = time.perf_counter()
-    t_prev = t_start
-    last_capture_started = t_start
-    t_capture_prev: Optional[float] = None
-
-    def on_close() -> None:
-        nonlocal running
-        running = False
-        root.quit()
-
-    def on_key(event: tk.Event) -> Optional[str]:  # type: ignore[type-arg]
-        if event.keysym == "space":
-            stop_pwm()
-            return "break"
-        focused = root.focus_get()
-        if isinstance(focused, (tk.Entry, tk.Spinbox)):
-            if event.keysym == "Escape":
-                root.focus_set()
-                return "break"
-            return None
-        if event.keysym == "Escape" or event.char == "q":
-            on_close()
-            return "break"
-        ch = event.char
-        if active_tab_index() == 0:
-            if calib_tab.handle_key(ch):
-                return "break"
-            return None
-        if ch == "d":
-            stop_pwm()
-        elif ch == "r":
-            arm_or_pause()
-        elif ch == "c":
-            recalibrate_h()
-        elif ch == "m":
-            resegment_maze()
-        elif ch == "s":
-            _save_all_config()
-        return None
-
-    root.protocol("WM_DELETE_WINDOW", on_close)
-    root.bind("<KeyPress>", on_key)
-
-    HUD_MIN_INTERVAL_S = 1.0 / 30.0
-    UART_INFLIGHT_TIMEOUT_S = 0.060
-    last_hud_render_t = 0.0
-    last_calib_render_t = 0.0
-    pending_ack_rtt_ms = -1.0
-    in_flight_seq: Optional[int] = None
-    last_uart_send_t = 0.0
-    last_sent_command: Optional[Tuple[float, float]] = None
-
-    def send_tilt_command(command: Tuple[float, float], now: float, *, urgent: bool = False) -> bool:
-        nonlocal seq_counter, in_flight_seq, last_uart_send_t, last_sent_command
-        if not pwm_active:
+    def send(self, command: tuple[float, float], now: float, urgent: bool = False) -> bool:
+        if not self.state.armed:
             return False
-        use_pacing = isinstance(actuator, EnricoESP32Actuator) and cfg.actuator.use_seq_ack
-        if use_pacing and not urgent and in_flight_seq is not None and now - last_uart_send_t < UART_INFLIGHT_TIMEOUT_S:
+        paced = isinstance(self.actuator, EnricoESP32Actuator) and self.cfg.actuator.use_seq_ack
+        if paced and not urgent and self.waiting_seq is not None and now - self.t_sent < ACK_TIMEOUT_S:
             return False
         seq = None
-        if cfg.actuator.use_seq_ack:
-            seq_counter += 1
-            seq = seq_counter
-        actuator.send_tilt(*command, seq=seq)
-        last_sent_command = tuple(round(v, 2) for v in command) if isinstance(actuator, EnricoESP32Actuator) else command
-        last_uart_send_t = time.perf_counter()
-        if use_pacing:
-            in_flight_seq = seq
+        if self.cfg.actuator.use_seq_ack:
+            self.seq += 1
+            seq = self.seq
+        self.actuator.send_tilt(*command, seq=seq)
+        self.last_sent = tuple(round(v, 2) for v in command) if isinstance(self.actuator, EnricoESP32Actuator) else command
+        self.t_sent = time.perf_counter()
+        if paced:
+            self.waiting_seq = seq
         return True
 
-    def tick() -> None:
-        nonlocal t_prev, t_capture_prev, last_capture_started, maze_map
-        nonlocal last_ball_seen_t, latest_frame, latest_rect
-        nonlocal last_frame_seq, ui_dirty, last_ball_found, last_fx, last_fy, last_vx, last_vy
-        nonlocal last_roll_cmd, last_pitch_cmd, last_cap_ms, last_proc_ms, last_ack_rtt_ms, last_fps
-        nonlocal last_failsafe, last_geofence_tripped, last_dyn_h_status
-        nonlocal last_hud_render_t, last_calib_render_t, pending_ack_rtt_ms, in_flight_seq
-
-        if not running:
+    def _poll_ack(self) -> None:
+        if not self.state.armed:
+            self.waiting_seq = None
             return
+        ack = self.actuator.poll_ack()
+        if not self.actuator.enabled:
+            self.stop()
+            self.notify("Servos turned off by the ESP32\nCheck the servo power (SW1), then arm again.", "error")
+            return
+        if ack is not None:
+            self.ack_ms = ack.rtt_ms
+            if self.waiting_seq is not None and ack.seq >= self.waiting_seq:
+                self.waiting_seq = None
 
-        if pwm_active:
-            ack = actuator.poll_ack()
-            if ack is not None:
-                pending_ack_rtt_ms = ack.rtt_ms
-                last_ack_rtt_ms = ack.rtt_ms
-                if in_flight_seq is not None and ack.seq >= in_flight_seq:
-                    in_flight_seq = None
-        else:
-            in_flight_seq = None
+    def tick(self) -> None:
+        try:
+            self._tick()
+        except SerialException as exc:
+            self._board_lost(exc)
+        self.root.after(1, self.tick)
 
-        tab_idx = active_tab_index()
-        captured = cam_holder[0].get_latest(last_frame_seq) if cam_holder[0] is not None else None
+    def _tick(self) -> None:
+        while not self._events.empty():
+            self._connected(*self._events.get_nowait())
+        self._poll_ack()
+        captured = self.camera.get_latest(self.frame_seq) if self.camera is not None else None
         if captured is None:
-            now_idle = time.perf_counter()
-            if now_idle - t_prev > 0.1 and relative.active:
-                relative.cancel("Failsafe")
-                send_tilt_command(drive.neutral_tilt(), now_idle, urgent=True)
-                ui_dirty = True
-            if tab_idx == 0 and calib_tab.ui_dirty:
-                calib_tab.ui_dirty = False
-                last_calib_render_t = now_idle
-                calib_tab.render(None, last_fps)
-            elif tab_idx == 1 and ui_dirty:
-                ui_dirty = False
-                last_hud_render_t = now_idle
-                render_hud_and_ui()
-            if running:
-                root.after(1, tick)
+            self._no_frame(time.perf_counter())
             return
-
-        if relative.active and captured.seq != last_frame_seq + 1 and relative.estimator is not None:
-            relative.estimator.interrupt()
-        last_frame_seq = captured.seq
-        last_capture_started = captured.t_start
-        interval = captured.t_end - t_prev
-        if captured.capture_time_s is not None and t_capture_prev is not None:
-            interval = captured.capture_time_s - t_capture_prev
+        if self.relative.active and captured.seq != self.frame_seq + 1 and self.relative.estimator is not None:
+            self.relative.estimator.interrupt()
+        self.frame_seq = captured.seq
+        interval = captured.t_end - self.t_frame
+        if captured.capture_time_s is not None and self.t_capture is not None:
+            interval = captured.capture_time_s - self.t_capture
         dt_s = max(1e-4, interval)
-        t_prev = captured.t_end
-        t_capture_prev = captured.capture_time_s
-        last_fps = 1.0 / dt_s
+        self.t_frame, self.t_capture = captured.t_end, captured.capture_time_s
+        self.state.camera = "ok"
+        self.frame = self.vision.undistort(captured.frame)
+        if self.screen == "Run":
+            self._control(captured, dt_s)
+        elif time.perf_counter() - self.t_drawn >= VISION_REDRAW_S:
+            self._find_board(self.frame)
+            self.vision_screen.show(self.frame)
+            self._show_links()
+            self.t_drawn = time.perf_counter()
 
-        frame = vision.undistort(captured.frame)
-        latest_frame = frame
-
-        if tab_idx == 0:
-            now_calib = time.perf_counter()
-            if calib_tab.ui_dirty or (now_calib - last_calib_render_t) >= HUD_MIN_INTERVAL_S:
-                calib_tab.ui_dirty = False
-                last_calib_render_t = now_calib
-                calib_tab.render(frame, last_fps)
+    def _no_frame(self, now: float) -> None:
+        if now - self.t_frame > FRAME_GAP_S and self.relative.active:
+            self.relative.cancel("Failsafe")
+            self.send(self.drive.neutral_tilt(), now, urgent=True)
+            self.notify("Stopped: no camera images\nCheck the camera connection.", "error")
+        if self.camera is not None and now - self.t_frame > CAMERA_LOST_S:
+            self.state.camera = "missing"
+            self.state.camera_error = "No images are arriving. Keep iMuninn open on the iPhone, then retry."
+        if self.state.camera != "ok":
+            self.state.ball = False
+        # Between two images there is nothing new to draw.
+        if now - max(self.t_drawn, self.t_frame) >= FRAME_GAP_S:
+            self.t_drawn = now
+            waiting = {"connecting": "Connecting to the camera", "ok": "Waiting for the first image"}.get(
+                self.state.camera, "Camera not connected\n" + self.state.camera_error)
+            if self.screen == "Vision":
+                if self.state.camera != "ok" or self.frame is None:
+                    self.vision_screen.show(None, waiting)
             else:
-                calib_tab.latest_frame = frame
-            if running:
-                root.after(1, tick)
-            return
+                if self.state.camera != "ok" or self.top is None:
+                    self.run_screen.board.say(waiting.split("\n")[0])
+                self.run_screen.update_state(self._current_state())
+            self._show_links()
 
-        was_ui_dirty = ui_dirty
-        ui_dirty = False
-        t1 = time.perf_counter()
-        cap_ms = captured.capture_ms
-
-        if dyn_h_var.get():
-            h_updated, h_n = vision.update_dynamic_homography(frame)
-            last_dyn_h_status = f"LOCKED ({h_n}/4)" if h_updated else f"HOLD ({h_n}/4)"
-        else:
-            last_dyn_h_status = "STATIC"
-
-        if vision.H is None:
-            corners, _ = vision.detect_colored_markers(frame)
+    def _find_board(self, frame: np.ndarray) -> bool:
+        """Update the homography. Returns whether the board position is known."""
+        now = time.perf_counter()
+        if self.vision.H is not None and self.cfg.board.dynamic_homography:
+            _, self.state.markers = self.vision.update_dynamic_homography(frame)
+        elif self.vision.H is not None:
+            self.state.markers = 4
+        if self.state.markers == 4:
+            self.t_markers = now
+        # Moved too far to be followed, or never found: search the whole image, but never during a run.
+        if self.vision.H is None or now - self.t_markers > 0.5 and not self.relative.active:
+            corners, mask = self.vision.detect_colored_markers(frame)
+            self.state.markers = 4 if corners is not None else min(3, count_marker_candidates(mask, self.cfg.marker_hsv))
             if corners is not None:
-                vision.compute_homography(corners)
-                print("[INFO] Homography calibrated automatically from 4 colored markers.")
-            else:
-                cancel_relative()
-                vis = frame.copy()
-                cv2.putText(
-                    vis,
-                    "No Homography! Switch to Tab 1 (Calibration) for 4-Click H",
-                    (20, 40),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.65,
-                    (0, 0, 255),
-                    2,
-                )
-                video_pane.update_frame(vis)
-                banner.set("NO HOMOGRAPHY — USE CALIBRATION TAB", "red")
-                if running:
-                    root.after(1, tick)
-                return
+                self.vision.compute_homography(corners)
+                self.t_markers = now
+                self.maze = None
+        self.state.located = self.vision.H is not None
+        return self.state.located
 
-        rect = vision.rectify(frame)
-        latest_rect = rect
+    def _control(self, captured: Any, dt_s: float) -> None:
+        cfg, relative, drive, s = self.cfg, self.relative, self.drive, self.state
+        t1 = time.perf_counter()
+        if not self._find_board(self.frame):
+            self.cancel()
+            s.ball = False
+            if t1 - self.t_drawn >= VISION_REDRAW_S:
+                self.t_drawn = t1
+                self.run_screen.show_board(self.frame)
+                self.run_screen.update_state(self._current_state())
+                self._show_links()
+            return
+        rect = self.top = self.vision.rectify(self.frame)
         t2 = time.perf_counter()
-
-        if maze_map is None:
-            maze_map = vision.segment_maze(rect, mask_out_ball=True)
-            _cache_wall_overlay(maze_map)
-            print(f"[INFO] Maze segmented (mode={cfg.maze.wall_mode}, Otsu={maze_map.otsu_threshold:.1f}).")
+        if self.maze is None:
+            self.maze = self.vision.segment_maze(rect)
 
         t_ball_start = time.perf_counter()
-        raw_det, _ = vision.detect_ball(rect)
-        det = jump_gate.filter(raw_det)
+        det = self.jump_gate.filter(self.vision.detect_ball(rect)[0])
         t3 = time.perf_counter()
-
-        unstick_before = drive.unstick_state
-        failures_before = drive.unstick_failures
+        unstick_before, failures_before = drive.unstick_state, drive.unstick_failures
         if det.found:
-            last_ball_seen_t = t3
+            self.t_ball = t3
         else:
             drive.abort_unstick()
-        fx, fy, vx, vy = step_ball_filter(kalman, det.found, det.x_mm, det.y_mm, dt_s)
+        fx, fy, vx, vy = step_ball_filter(self.kalman, det.found, det.x_mm, det.y_mm, dt_s)
         t4 = time.perf_counter()
 
-        failsafe = 0
-        geofence_tripped = False
         roll_cmd, pitch_cmd = drive.neutral_tilt()
-        lost_ms = (t4 - last_ball_seen_t) * 1000.0
-        in_safe_zone = (not det.found) or is_in_geofence(fx, fy, cfg.board.width_mm, cfg.board.height_mm)
-        relative_phase_before = relative.phase
-
-        if lost_ms > cfg.control.failsafe_timeout_ms or not in_safe_zone:
-            failsafe = 1
-            geofence_tripped = lost_ms <= cfg.control.failsafe_timeout_ms and not in_safe_zone
+        phase_before = relative.phase
+        ball_lost = (t4 - self.t_ball) * 1000.0 > cfg.control.failsafe_timeout_ms
+        at_border = det.found and not is_in_geofence(fx, fy, cfg.board.width_mm, cfg.board.height_mm)
+        failsafe = int(ball_lost or at_border)
+        if failsafe:
             if relative.active:
                 relative.cancel("Failsafe")
+                self.notify("Stopped: ball lost\nPut it back on the board and start again." if ball_lost else
+                            "Stopped: ball at the border\nMove it towards the centre and start again.", "warn")
             drive.reset(reset_backlash=False)
-            kalman.reset()
-            jump_gate.reset()
+            self._reset_filters()
             roll_cmd, pitch_cmd = drive.neutral_tilt()
-        elif pwm_active and control_active:
-            roll_cmd, pitch_cmd = relative.step(
-                captured.t_start, (det.x_mm, det.y_mm), (det.x_mm, det.y_mm), (vx, vy), dt_s, det.found,
-            )
-            if relative.phase != relative_phase_before or relative.message and relative.message != solver_toast_text:
-                if relative.message:
-                    _solver_toast(relative.message, "amber", 5.0)
-                    if relative.phase != relative_phase_before:
-                        print(f"[WARN] {relative.message}")
-                elif relative.phase == "Goal reached":
-                    learned = ""
-                    if relative.runs_used:
-                        level, sd, _gain = relative.calibration
-                        learned = f" | level {tilt_text(level)} from {relative.runs_used} runs"
-                        print(f"[INFO] Level learned from {relative.runs_used} runs: roll/pitch {tilt_text(level)}, "
-                              f"SD {tilt_text(sd)}.")
-                    _solver_toast("GOAL REACHED" + learned, "green", 3.5)
-                elif relative.phase == "Level calibrated":
-                    level, sd, gain = relative.calibration
-                    _solver_toast(f"LEVEL SAVED {tilt_text(level)} | press Start run", "green", 5.0)
-                    print(f"[INFO] Level calibrated in {relative.acquire_time:.1f} s: roll/pitch {tilt_text(level)}, "
-                          f"SD {tilt_text(sd)}, gain {gain[0]:.0f}/{gain[1]:.0f} mm/s2 per deg.")
+        elif s.armed:
+            raw = det.x_mm, det.y_mm
+            roll_cmd, pitch_cmd = relative.step(captured.t_start, raw, raw, (vx, vy), dt_s, det.found)
+            if relative.phase != phase_before:
+                self._report_phase()
         if failures_before < 6 <= drive.unstick_failures:
-            _solver_toast("UNSTICK | 6 attempts failed, still trying", "amber")
+            self.notify("The ball is stuck: still trying stronger pushes.", "warn")
         t5 = time.perf_counter()
 
-        # A pulse edge must reach the UART immediately, even while the preceding command awaits ACK.
-        safety_override = (not control_active) or bool(failsafe)
-        cmd_sent = send_tilt_command(
-            drive.neutral_tilt() if safety_override else (roll_cmd, pitch_cmd), t5,
-            urgent=safety_override or unstick_before != drive.unstick_state
-            or relative_phase_before != relative.phase or not det.found,
+        # A pulse edge must reach the ESP32 at once, even while the previous command waits for its ACK.
+        cmd_sent = self.send(
+            (roll_cmd, pitch_cmd), t5,
+            urgent=bool(failsafe) or unstick_before != drive.unstick_state or phase_before != relative.phase
+            or not det.found,
         )
         if cmd_sent and relative.active and relative.estimator is not None:
-            relative.estimator.sent(captured.t_start, last_sent_command)
+            relative.estimator.sent(captured.t_start, self.last_sent)
         t6 = time.perf_counter()
+        self._poll_ack()
+        ack_rtt_ms, self.ack_ms = self.ack_ms, -1.0
 
-        if pwm_active:
-            ack = actuator.poll_ack()
-            if ack is not None:
-                pending_ack_rtt_ms = ack.rtt_ms
-                last_ack_rtt_ms = ack.rtt_ms
-                if in_flight_seq is not None and ack.seq >= in_flight_seq:
-                    in_flight_seq = None
-        ack_rtt_ms = pending_ack_rtt_ms
-        pending_ack_rtt_ms = -1.0
-
+        s.ball, self.ball, self.velocity, self.t_input = det.found, (fx, fy), (vx, vy), captured.t_start
+        cap_ms = captured.capture_ms
         proc_ms = (t6 - t1) * 1000.0
         queue_ms = max(0.0, (t1 - captured.t_end) * 1000.0)
         frame_to_cmd_ms = max(0.0, (t6 - captured.t_end) * 1000.0)
         total_pc_ms = max(0.0, (t6 - captured.t_start) * 1000.0)
-        goal_reached_now = relative.phase == "Goal reached"
+        goal = cfg.planner.goal_xy_mm
         rel_level = drive.relative_level
         rel_sd = relative.estimator.sd if rel_level is not None and relative.estimator is not None else ("", "")
         rel_aim = relative.aim_xy
-        logger.log(
+        self.logger.log(
             {
-                "t_s": round(captured.t_start - t_start, 4),
+                "t_s": round(captured.t_start - self.t_start, 4),
                 "dt_ms": round(dt_s * 1000.0, 3),
                 "t_capture_ms": round(cap_ms, 3),
                 "t_queue_ms": round(queue_ms, 3),
@@ -871,61 +601,141 @@ def main() -> None:
                 "roll_cmd_deg": round(roll_cmd, 2),
                 "pitch_cmd_deg": round(pitch_cmd, 2),
                 "failsafe": failsafe,
-                "backlash_roll_deg": round(cfg.control.backlash_roll_deg, 3),
-                "backlash_pitch_deg": round(cfg.control.backlash_pitch_deg, 3),
-                "backlash_hysteresis_deg": round(cfg.control.backlash_hysteresis_deg, 3),
-                "backlash_ramp_deg": round(drive.backlash_roll.ramp_deg, 3),
-                "goal_reached": int(goal_reached_now),
-                "goal_x_mm": round(goal_mm[0], 2) if goal_mm is not None else -1.0,
-                "goal_y_mm": round(goal_mm[1], 2) if goal_mm is not None else -1.0,
-                "roll_trim_deg": round(cfg.control.roll_trim_deg, 3),
-                "pitch_trim_deg": round(cfg.control.pitch_trim_deg, 3),
+                "backlash_roll_deg": round(self.cfg.control.backlash_roll_deg, 3),
+                "backlash_pitch_deg": round(self.cfg.control.backlash_pitch_deg, 3),
+                "backlash_hysteresis_deg": round(self.cfg.control.backlash_hysteresis_deg, 3),
+                "backlash_ramp_deg": round(self.drive.backlash_roll.ramp_deg, 3),
+                "goal_reached": int(self.relative.phase == "Goal reached"),
+                "goal_x_mm": round(goal[0], 2),
+                "goal_y_mm": round(goal[1], 2),
+                "roll_trim_deg": round(self.cfg.control.roll_trim_deg, 3),
+                "pitch_trim_deg": round(self.cfg.control.pitch_trim_deg, 3),
                 "filter_mode": "kalman",
                 "t_optical_ms": round(captured.optical_ms, 3),
-                "unstick_state": drive.unstick_state,
-                "unstick_amp_deg": round(drive.unstick_amp_deg, 3),
+                "unstick_state": self.drive.unstick_state,
+                "unstick_amp_deg": round(self.drive.unstick_amp_deg, 3),
                 "cmd_sent": int(cmd_sent),
-                "relative_phase": relative.phase,
+                "relative_phase": self.relative.phase,
                 "level_roll_deg": rel_level[0] if rel_level else "",
                 "level_pitch_deg": rel_level[1] if rel_level else "",
                 "level_sd_roll_deg": rel_sd[0],
                 "level_sd_pitch_deg": rel_sd[1],
                 "aim_x_mm": rel_aim[0] if rel_aim else "",
                 "aim_y_mm": rel_aim[1] if rel_aim else "",
-                "v_ref_mm_s": relative.v_ref if relative.v_ref is not None else "",
+                "v_ref_mm_s": self.relative.v_ref if self.relative.v_ref is not None else "",
             }
         )
 
-        last_ball_found = det.found
-        last_fx = fx
-        last_fy = fy
-        last_vx = vx
-        last_vy = vy
-        last_roll_cmd = roll_cmd
-        last_pitch_cmd = pitch_cmd
-        last_cap_ms = cap_ms
-        last_proc_ms = proc_ms
-        last_ack_rtt_ms = ack_rtt_ms
-        last_failsafe = failsafe
-        last_geofence_tripped = geofence_tripped
+        if t6 - self.t_drawn >= BOARD_REDRAW_S:
+            self.t_drawn = t6
+            self.run_screen.show_board(self._board_view())
+            self.run_screen.update_state(self._current_state())
+            self._show_links()
 
-        if was_ui_dirty or (t6 - last_hud_render_t) >= HUD_MIN_INTERVAL_S:
-            last_hud_render_t = t6
-            render_hud_and_ui()
+    def _report_phase(self) -> None:
+        phase, message = self.relative.phase, self.relative.message
+        if phase == "Level calibrated":
+            _level, sd, gain = self.relative.calibration
+            print(f"[INFO] Level calibrated in {self.relative.acquire_time:.1f} s, SD {sd[0]:.2f}/{sd[1]:.2f} deg, "
+                  f"gain {gain[0]:.0f}/{gain[1]:.0f} mm/s2 per deg")
+            self.notify("Level calibrated\nPress Start run.", "ok")
+        elif phase == "Goal reached":
+            runs = self.relative.runs_used
+            self.notify("Goal reached\n" + (message or f"Level refined with {runs} run{'s' if runs != 1 else ''}."),
+                        "warn" if message else "ok")
+        elif not self.relative.active:
+            self.notify(f"{phase}\n{message}", "warn")
 
-        if running:
-            root.after(1, tick)
+    # Drawing
 
-    present_window(root)
-    root.after(1, tick)
+    def _current_state(self) -> RunState:
+        s = self.state
+        s.walls, s.start = self.maze is not None, self.cfg.control.relative_start_xy_mm is not None
+        s.level = self.relative.calibration[0] if self.relative.calibration is not None else None
+        s.phase = self.relative.phase
+        return s
+
+    def _show_links(self) -> None:
+        for name, value in (("Camera", self.state.camera), ("ESP32", self.state.board)):
+            color = {"ok": theme.OK, "missing": theme.ERROR}.get(value, theme.FAINT)
+            if self.links[name].cget("text_color") != color:
+                self.links[name].configure(text_color=color)
+
+    def _board_view(self) -> np.ndarray:
+        view, scale = self.top.copy(), self.cfg.board.px_per_mm
+        if self.maze is not None:
+            walls = self.maze.walls_bin_px > 0
+            view[walls] = view[walls] // 2 + np.array((20, 20, 105), np.uint8)
+
+        def px(point) -> tuple[int, int]:
+            return round(point[0] * scale), round(point[1] * scale)
+
+        def spot(point, color, name: str) -> None:
+            centre = px(point)
+            cv2.circle(view, centre, round(GOAL_RADIUS_MM * scale), color, 2, cv2.LINE_AA)
+            cv2.circle(view, centre, 3, color, -1, cv2.LINE_AA)
+            (w, _h), _ = cv2.getTextSize(name, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)
+            cv2.putText(view, name, (centre[0] - w // 2, centre[1] + 17), cv2.FONT_HERSHEY_SIMPLEX, 0.42, color, 1,
+                        cv2.LINE_AA)
+
+        if self.cfg.control.relative_start_xy_mm is not None:
+            spot(self.cfg.control.relative_start_xy_mm, (168, 95, 31), "START")
+        spot(self.cfg.planner.goal_xy_mm, (60, 125, 20), "GOAL")
+        if self.state.ball:
+            if self.relative.aim_xy is not None:
+                cv2.line(view, px(self.ball), px(self.relative.aim_xy), (255, 255, 255), 2, cv2.LINE_AA)
+            cv2.circle(view, px(self.ball), round(self.cfg.maze.ball_radius_mm * scale), (255, 255, 255), 2, cv2.LINE_AA)
+        return view
+
+    def close(self) -> None:
+        if self.actuator is not None:
+            self.actuator.close()
+        if self.camera is not None:
+            self.camera.stop_and_release()
+        self.logger.close_and_summarize()
+        self._save_route()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Labyrinth Solver")
+    parser.add_argument("--config", type=str, default=str(DEFAULT_CONFIG_PATH))
+    parser.add_argument("--camera", type=int, default=None, help="use the USB webcam with this index")
+    parser.add_argument("--phone", type=str, default=None, help="iMuninn phone: 'usb' or its IP address")
+    parser.add_argument("--phone-format", type=str, default=None, help="phone image format, e.g. 1440x1080@60")
+    parser.add_argument("--backend", type=str, default=None, choices=["enrico", "zephyr", "mock"])
+    parser.add_argument("--port", type=str, default=None, help="ESP32 serial port, found automatically if omitted")
+    parser.add_argument("--dry-run", action="store_true", help="simulate the ESP32")
+    parser.add_argument("--calibrate", action="store_true", help="open on the Vision screen")
+    args = parser.parse_args()
+
+    if sys.stdout is None:  # started without a console by Labyrinth_Studio.bat
+        LOG_PATH.parent.mkdir(exist_ok=True)
+        sys.stdout = sys.stderr = LOG_PATH.open("w", encoding="utf-8", buffering=1)
+    ctypes.windll.kernel32.CreateMutexW(None, False, "LabyrinthSolver")  # Windows frees it when the program ends
+    if ctypes.windll.kernel32.GetLastError() == 183:  # already running: camera and ESP32 are taken
+        window = ctypes.windll.user32.FindWindowW("TkTopLevel", "Labyrinth Solver")
+        ctypes.windll.user32.ShowWindow(window, 9)
+        ctypes.windll.user32.SetForegroundWindow(window)
+        return
+
+    cfg = SystemConfig.load(args.config)
+    if args.camera is not None:
+        cfg.camera.source, cfg.camera.index = "webcam", args.camera
+    elif args.phone is not None:
+        cfg.camera.source = "phone_usb" if args.phone.lower() == "usb" else "phone_wifi"
+        if cfg.camera.source == "phone_wifi":
+            cfg.camera.phone_address = args.phone
+    if args.phone_format is not None:
+        cfg.camera.phone_format = args.phone_format
+
+    ctk.set_appearance_mode("dark")
+    root = ctk.CTk()
+    studio = Studio(root, args, cfg)
+    root.after(1, studio.tick)
     try:
         root.mainloop()
     finally:
-        running = False
-        actuator.close()
-        if cam_holder[0] is not None:
-            cam_holder[0].stop_and_release()
-        logger.close_and_summarize()
+        studio.close()
         try:
             root.destroy()
         except tk.TclError:
@@ -933,4 +743,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as error:
+        traceback.print_exc()
+        ctypes.windll.user32.MessageBoxW(None, f"{type(error).__name__}: {error}", "Labyrinth Solver", 0x10)
+        sys.exit(1)

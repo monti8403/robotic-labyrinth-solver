@@ -69,28 +69,18 @@
     }
   },
   "filter": {
-    "lpf_cutoff_hz": 4.5,
     "max_jump_mm": 25.0,
-    "mode": "kalman"
+    "kalman_sigma_r_mm": 0.03,
+    "kalman_sigma_a_mm_s2": 50.0
   },
   "planner": {
-    "edt_weight": 1.0,
-    "los_min_clearance_mm": 0.5,
-    "acceptance_radius_mm": 14.0,
-    "use_carrot": true,
-    "lookahead_mm": 32.0,
     "goal_xy_mm": [
-      152.0,
-      15.0
+      158.4,
+      115.28
     ]
   },
   "control": {
-    "kp": 0.015,
-    "ki": 0.006,
-    "kd": 0.012,
     "tilt_max_deg": 6.0,
-    "integral_limit": 480.0,
-    "integral_deadband_mm": 5.0,
     "invert_x": true,
     "invert_y": true,
     "swap_xy": false,
@@ -100,20 +90,29 @@
     "backlash_pitch_deg": 3.0,
     "backlash_hysteresis_deg": 0.35,
     "backlash_ramp_deg": 3.0,
-    "controller_mode": "cascade_vel",
-    "cascade_v_max_mm_s": 42.0,
-    "stiction_ff_deg": 1.0,
-    "path_frame_control": true,
-    "v_min_mm_s": 20.0,
-    "rolling_ff_deg": 0.4,
-    "cross_deadband_mm": 6.0,
-    "goal_brake_zone_mm": 45.0,
-    "geofence_margin_mm": 18.0,
     "failsafe_timeout_ms": 500.0,
-    "unstick_pulses": true,
-    "unstick_max_failures": 6,
-    "overspeed_brake_mm_s": 140.0,
-    "goal_park_speed_mm_s": 25.0
+    "unstick_amplitudes_deg": [
+      3.0,
+      4.0,
+      5.0
+    ],
+    "unstick_observe_deg": 1.0,
+    "unstick_pulse_s": 0.2,
+    "unstick_observe_s": 0.3,
+    "unstick_anchor_mm": 1.0,
+    "unstick_stall_s": 0.3,
+    "unstick_release_mm": 1.5,
+    "relative_speed_mm_s": 60.0,
+    "relative_start_xy_mm": [
+      25.96,
+      20.68
+    ],
+    "relative_delay_s": 0.18,
+    "relative_play_deg": [
+      2.26,
+      2.99
+    ],
+    "relative_track_deg_s": 0.1
   },
   "actuator": {
     "backend": "enrico",

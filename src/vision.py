@@ -350,6 +350,10 @@ class VisionPipeline:
             return True, 4
         return False, n_ok if self._last_corners_px is not None else 0
 
+    def forget_board(self) -> None:
+        """Drop the homography: the next markers found set a new one."""
+        self.H = self._last_corners_px = None
+
     def rectify(self, frame_bgr: np.ndarray) -> np.ndarray:
         if self.H is None:
             raise RuntimeError("Homography H is not calibrated yet.")

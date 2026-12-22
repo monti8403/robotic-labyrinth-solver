@@ -8,7 +8,7 @@ import math
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 try:
     import serial
@@ -369,3 +369,31 @@ def create_actuator(backend: str, port: str, baud: int) -> Actuator:
     if name == "zephyr":
         return ZephyrPCA9685Actuator(port=port, baud=baud)
     raise ValueError(f"Unknown actuator backend: {backend}")
+
+
+USB_SERIAL_VIDS = {0x303A, 0x10C4, 0x1A86, 0x0403}  # Espressif, CP210x, CH340, FTDI
+
+
+def candidate_ports(preferred: str) -> List[str]:
+    """Serial ports that can be the ESP32, the configured one first."""
+    from serial.tools import list_ports
+
+    found = [p.device for p in list_ports.comports() if p.vid in USB_SERIAL_VIDS]
+    return sorted(found, key=lambda device: (device.upper() != preferred.upper(), device))
+
+
+def connect_actuator(backend: str, port: str, baud: int) -> Actuator:
+    """Open the board, looking for its serial port if it is not on the configured one."""
+    ports = [port] if backend != "enrico" else candidate_ports(port)
+    if not ports:
+        raise RuntimeError("Connect the ESP32 with its USB cable, then retry.")
+    errors = []
+    for device in ports:
+        actuator = create_actuator(backend, device, baud)
+        try:
+            actuator.connect()
+            return actuator
+        except Exception as exc:
+            actuator.close()
+            errors.append(f"{device}: {exc}")
+    raise RuntimeError("The ESP32 does not answer. Close other programs that use it, then retry.\n" + "\n".join(errors))

@@ -32,8 +32,8 @@ from src.logger import CSV_COLUMNS, RunLogger
 from src.level import GRAVITY_GAIN, LevelEstimator, ROLLING_FRICTION, play_step
 from src.planner import DirectionField
 from src.relative import RelativeController
-from src.ui_calibration import count_marker_candidates
-from src.ui_tk import ThreadedCamera, compute_letterbox, configure_notebook_style, map_canvas_to_image_xy
+from src.ui_vision import count_marker_candidates
+from src.ui_tk import ThreadedCamera, compute_letterbox, map_canvas_to_image_xy
 from src.vision import (
     BallDetection,
     BallJumpGate,
@@ -414,9 +414,6 @@ def test_ball_jump_gate() -> None:
 
 
 def test_unified_gui_helpers() -> None:
-    import src.main as main_mod
-
-    assert callable(main_mod.main) and callable(configure_notebook_style)
     cfg = SystemConfig()
     mask = np.zeros((300, 400), dtype=np.uint8)
     for cx, cy in ((50, 50), (350, 50), (350, 250), (50, 250)):
@@ -945,170 +942,191 @@ def test_level_calibration() -> None:
     print("[PASS] Delay prediction: in-flight commands only, weaker push while the first one is not yet visible")
 
 
-def test_relative_gui_smoke() -> None:
-    import tkinter as tk
-    from tkinter import ttk
+def test_studio_window() -> None:
+    import argparse
+    import customtkinter as ctk
+    from serial import SerialException
     from src import main as studio
     from src.ui_tk import CapturedFrame
 
     actuator = MockActuator()
-    state = {"frame": True, "ball_x": 250, "reconnects": 0}
+    fake = {"frame": True, "x": 250, "opened": 0, "camera_error": RuntimeError("No iPhone on the USB cable")}
     cfg = SystemConfig.load(ROOT / "config/phone_config.json")
     cfg.board.cached_homography = np.eye(3).tolist()
     cfg.board.dynamic_homography = False
     cfg.maze.wall_mode = "otsu"
     cfg.planner.goal_xy_mm = [155, 110]
+    cfg.control.relative_start_xy_mm = None
 
     class SyntheticCamera:
         def __init__(self, _source):
-            state["reconnects"] += 1
-            self.seq = -1
-            self.last_t = -math.inf
+            self.seq, self.last_t = -1, -math.inf
 
         def get_latest(self, _last_seq):
             now = time.perf_counter()
-            if not state["frame"] or now - self.last_t < 1 / 60:
+            if not fake["frame"] or now - self.last_t < 1 / 60:
                 return None
             self.seq += 1
             self.last_t = now
             frame = np.full((500, 500, 3), 255, np.uint8)
             cv2.rectangle(frame, (0, 0), (499, 499), (0, 0, 0), 3)
-            if state["ball_x"] is not None:
-                cv2.circle(frame, (state["ball_x"], 250), 22, (255, 0, 0), -1)
+            if fake["x"] is not None:
+                cv2.circle(frame, (fake["x"], 250), 22, (255, 0, 0), -1)
             return CapturedFrame(self.seq, frame, now, now)
 
         def stop_and_release(self):
             pass
 
+    def open_source(*_args):
+        fake["opened"] += 1
+        if fake["camera_error"] is not None:
+            raise fake["camera_error"]
+
     errors = []
-    completed = []
-
-    def widgets(parent):
-        for child in parent.winfo_children():
-            yield child
-            yield from widgets(child)
-
-    def setup(root):
-        root.deiconify()
-        root.report_callback_exception = lambda _cls, exc, _trace: (errors.append(exc), root.quit())
-        elements = list(widgets(root))
-        notebook = next(w for w in elements if isinstance(w, ttk.Notebook))
-        board = next(w for w in elements if isinstance(w, studio.VideoPane) and w._on_click is not None
-                     and w.canvas.bind("<Button-3>"))
-
-        def click(label):
-            next(w for w in elements if isinstance(w, (tk.Button, tk.Checkbutton))
-                 and w.cget("text") == label).invoke()
-
-        def actions():
-            click("ARM / PAUSE (r)")
-            trim = cfg.control.roll_trim_deg, cfg.control.pitch_trim_deg
-            click("Calibrate level")  # needs no start point
-            yield
-            assert actuator.enabled and actuator.last_cmd != trim
-            click("STOP PWM (d / SPACE)")
-            yield
-            assert not actuator.enabled
-            board.canvas.event_generate("<Button-3>", x=board._canvas_w // 2, y=board._canvas_h // 2)
-            click("ARM / PAUSE (r)")
-            click("Start run")
-            yield
-            assert actuator.last_cmd == trim, "A run without a calibrated level must not move the plate"
-            click("Calibrate level")
-            yield
-            assert actuator.enabled and actuator.last_cmd != (cfg.control.roll_trim_deg, cfg.control.pitch_trim_deg)
-            click("ARM / PAUSE (r)")
-            yield
-            assert actuator.enabled and actuator.last_cmd == (cfg.control.roll_trim_deg, cfg.control.pitch_trim_deg)
-            click("Calibrate level")
-            yield
-            click("STOP PWM (d / SPACE)")
-            yield
-            assert not actuator.enabled
-            click("ARM / PAUSE (r)")
-            click("Calibrate level")
-            yield
-            notebook.select(0)
-            yield
-            assert not actuator.enabled
-            notebook.select(1)
-            yield
-            click("ARM / PAUSE (r)")
-            click("Calibrate level")
-            yield
-            assert actuator.last_cmd != (cfg.control.roll_trim_deg, cfg.control.pitch_trim_deg)
-            click("Apply / Reconnect Cam")
-            yield
-            assert not actuator.enabled and state["reconnects"] == 2
-            click("ARM / PAUSE (r)")
-            click("Calibrate level")
-            yield
-            state["ball_x"] = None
-            yield
-            assert actuator.enabled and actuator.last_cmd == (cfg.control.roll_trim_deg, cfg.control.pitch_trim_deg)
-            yield
-            yield
-            state["ball_x"] = 250
-            yield
-            assert actuator.last_cmd == (cfg.control.roll_trim_deg, cfg.control.pitch_trim_deg)
-            click("Calibrate level")
-            yield
-            assert actuator.last_cmd != (cfg.control.roll_trim_deg, cfg.control.pitch_trim_deg)
-            state["ball_x"] = 6
-            yield
-            assert actuator.last_cmd == (cfg.control.roll_trim_deg, cfg.control.pitch_trim_deg)
-            state["ball_x"] = 250
-            yield
-            click("Calibrate level")
-            yield
-            assert actuator.last_cmd != (cfg.control.roll_trim_deg, cfg.control.pitch_trim_deg)
-            state["frame"] = False
-            yield
-            assert actuator.last_cmd == (cfg.control.roll_trim_deg, cfg.control.pitch_trim_deg)
-            state["frame"] = True
-            yield
-            assert actuator.last_cmd == trim, "A long frame gap must cancel the calibration"
-            completed.append(True)
-
-        steps = actions()
-
-        def advance():
-            try:
-                next(steps)
-            except StopIteration:
-                root.quit()
-            else:
-                root.after(180, advance)
-
-        root.after(300, advance)
-
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, \
+            patch.object(studio, "ThreadedCamera", SyntheticCamera), \
+            patch.object(studio, "open_video_source", open_source), \
+            patch.object(studio, "connect_actuator", lambda *_a: actuator), \
+            patch.object(studio, "EnricoESP32Actuator", MockActuator), \
+            patch.object(actuator, "poll_ack", return_value=None):
         preset = Path(tmp) / "config" / "test.json"
         cfg.save(preset)
-        with patch.object(sys, "argv", ["studio", "--config", str(preset), "--dry-run"]), \
-                patch.object(studio, "ThreadedCamera", SyntheticCamera), \
-                patch.object(studio, "open_video_source", return_value=None), \
-                patch.object(studio, "create_actuator", return_value=actuator), \
-                patch.object(studio, "EnricoESP32Actuator", MockActuator), \
-                patch.object(actuator, "poll_ack", return_value=None), \
-                patch.object(studio, "present_window", side_effect=setup):
-            studio.main()
-        assert not errors, errors
+        root = ctk.CTk()
+        root.report_callback_exception = lambda _cls, exc, _trace: errors.append(exc)
+        app = studio.Studio(root, argparse.Namespace(config=str(preset), dry_run=True, backend=None, port=None,
+                                                     camera=None, calibrate=False), cfg)
+        root.geometry("+-6000+0")  # off the screen, away from whoever is using the computer
+        run, relative, trim = app.run_screen, app.relative, (cfg.control.roll_trim_deg, cfg.control.pitch_trim_deg)
+        root.after(1, app.tick)
+
+        def wait(condition, what: str, timeout_s: float = 4.0) -> None:
+            end = time.perf_counter() + timeout_s
+            while not condition():
+                root.update()
+                assert not errors, errors
+                assert time.perf_counter() < end, f"Timeout: {what} ({app.state})"
+
+        def pause(seconds: float) -> None:
+            end = time.perf_counter() + seconds
+            wait(lambda: time.perf_counter() >= end, "pause")
+
+        def usable(widget) -> bool:
+            return widget.cget("state") == "normal"
+
+        def calibrate() -> None:
+            if not app.state.armed:
+                run.arm.invoke()
+            wait(lambda: usable(run.calibrate), "Calibrate enabled")
+            run.calibrate.invoke()
+            wait(lambda: actuator.last_cmd != trim, "the plate moves")
+
+        # A missing camera keeps the window open and can be retried.
+        wait(lambda: app.state.camera == "missing", "camera error")
+        wait(lambda: "No iPhone" in run.detail.cget("text"), "camera error shown")
+        assert not usable(run.calibrate) and not usable(run.run)
+        fake["camera_error"] = None
+        run.retry.invoke()
+        wait(lambda: app.state.camera == "ok" and app.state.ball and usable(run.arm), "camera connected")
+
+        # Calibrate needs no start point. Every way of stopping works.
+        calibrate()
+        run.stop._canvas.event_generate("<ButtonPress-1>")
+        wait(lambda: not actuator.enabled and not relative.active, "STOP")
+        calibrate()
+        root.focus_force()
+        root.event_generate("<KeyPress-space>")
+        wait(lambda: not actuator.enabled, "SPACE")
+        calibrate()
+        run.calibrate.invoke()
+        wait(lambda: actuator.last_cmd == trim and not relative.active, "cancel")
+        assert actuator.enabled, "Cancel holds the plate level with the servos on"
+        calibrate()
+        app.tabs.set("Vision")
+        app.show_screen("Vision")
+        wait(lambda: not actuator.enabled, "Vision stops the servos")
+        for step in ("Markers", "Top view", "Walls", "Ball"):
+            app.vision_screen.select(step)
+            with patch.object(app.vision_screen, "show", wraps=app.vision_screen.show) as shown:
+                pause(0.5)
+            assert shown.call_count >= 4, f"{step} is not live: {shown.call_count} images in 0.5 s"
+        app.show_screen("Run")
+        calibrate()
+        opened = fake["opened"]
+        app.connect_camera()
+        assert not actuator.enabled
+        wait(lambda: fake["opened"] == opened + 1 and app.state.camera == "ok" and app.state.ball, "reconnect")
+
+        # Safety: ball lost, ball at the border, no images.
+        for name, value in (("x", None), ("x", 6), ("frame", False)):
+            fake.update(frame=True, x=250)
+            wait(lambda: app.state.ball, "ball back")
+            calibrate()
+            fake[name] = value
+            wait(lambda: actuator.last_cmd == trim, f"neutral at once with {name}={value}", 0.4)
+            wait(lambda: relative.phase == "Failsafe", f"failsafe with {name}={value}")
+            assert app.state.notice.startswith("Stopped")
+        fake.update(frame=True, x=250)
+        wait(lambda: app.state.ball, "ball back")
+
+        # Start run needs a level and a start point, then reaches the goal.
+        assert not usable(run.run)
+        app.place("start", 250, 250)
+        assert SystemConfig.load(preset).control.relative_start_xy_mm == [110.0, 110.0]
+        relative.calibration = trim, (0.1, 0.1), (122.0, 122.0)
+        wait(lambda: usable(run.run), "Start run enabled")
+        run.run.invoke()
+        wait(lambda: relative.phase == "To goal", "goal phase")
+        fake["x"] = 300  # below the jump gate limit
+        pause(0.1)
+        fake["x"] = 350
+        wait(lambda: relative.phase == "Goal reached", "goal")
+        wait(lambda: run.title.cget("text") == "Goal reached", "goal shown")
+
+        # The ESP32 turns off or is unplugged.
+        actuator.enabled = False
+        wait(lambda: not app.state.armed and "ESP32" in app.state.notice, "disarmed by the board")
+        run.arm.invoke()
+        with patch.object(actuator, "send_tilt", side_effect=SerialException("unplugged")):
+            wait(lambda: app.state.board == "missing" and not app.state.armed, "board lost")
+        wait(lambda: run.retry.winfo_ismapped(), "Retry shown")
+        run.retry.invoke()
+        wait(lambda: app.state.board == "ok", "board back")
+
+        app.close()
+        root.destroy()
         log = next((Path(tmp) / "logs").glob("closedloop_mock_*.csv"))
         with log.open(newline="", encoding="utf-8") as stream:
-            relative_rows = [row for row in csv.DictReader(stream) if row["relative_phase"]]
-        assert any(row["relative_phase"] == "Level X" and row["cmd_sent"] == "1" for row in relative_rows)
-        assert any(row["relative_phase"] == "Level X" and row["cmd_sent"] == "0" for row in relative_rows)
-        first_loss = next(row for row in relative_rows
-                          if row["relative_phase"] == "Level X" and row["ball_found"] == "0")
-        assert first_loss["cmd_sent"] == "1" and first_loss["failsafe"] == "0"
-        assert (float(first_loss["roll_cmd_deg"]), float(first_loss["pitch_cmd_deg"])) == (
-            cfg.control.roll_trim_deg, cfg.control.pitch_trim_deg,
-        )
-        assert any(row["relative_phase"] == "Failsafe" and row["failsafe"] == "1" and row["ball_found"] == "0"
-                   for row in relative_rows)
-    assert completed
-    print("[PASS] Tk Studio smoke: pause, PWM stop, tab, reconnect, ACK pacing and failsafe")
+            rows = list(csv.DictReader(stream))
+        leveling = [row for row in rows if row["relative_phase"] == "Level X"]
+        assert {row["cmd_sent"] for row in leveling} == {"0", "1"}, "ACK pacing"
+        lost = next(row for row in leveling if row["ball_found"] == "0")
+        assert lost["cmd_sent"] == "1" and lost["failsafe"] == "0"
+        assert (float(lost["roll_cmd_deg"]), float(lost["pitch_cmd_deg"])) == trim
+        assert any(row["goal_reached"] == "1" for row in rows)
+    print("[PASS] Studio window: connection errors, stops, failsafes, calibration, run and ESP32 loss")
+
+
+def test_guide() -> None:
+    from src.ui_run import RunState, guide
+
+    ok = dict(camera="ok", board="ok", markers=4, located=True, ball=True, walls=True)
+    ready = dict(ok, armed=True, level=(1.0, 0.5), start=True)
+    for state, title, actions in (
+        (RunState(), "Connecting to the camera", set()),
+        (RunState(**dict(ok, camera="missing")), "Camera not connected", {"arm"}),
+        (RunState(**dict(ok, located=False)), "Board not located", {"arm"}),
+        (RunState(**dict(ok, board="missing")), "ESP32 not connected", set()),
+        (RunState(**dict(ok, ball=False)), "Ball not found", {"arm"}),
+        (RunState(**ok), "Ready", {"arm"}),
+        (RunState(**dict(ready, level=None)), "Calibrate the level", {"arm", "calibrate"}),
+        (RunState(**dict(ready, start=False)), "Choose the start", {"arm", "calibrate"}),
+        (RunState(**ready), "Ready to run", {"arm", "calibrate", "run"}),
+        (RunState(**dict(ready, phase="Level X")), "Calibrating level", {"arm", "calibrate"}),
+        (RunState(**dict(ready, phase="To goal")), "Solving the maze", {"arm", "run"}),
+    ):
+        got = guide(state)
+        assert (got[0], got[3]) == (title, actions), (state, got)
+    print("[PASS] Run screen guidance for every state")
 
 
 if __name__ == "__main__":
@@ -1137,5 +1155,6 @@ if __name__ == "__main__":
     test_relative_level_estimator()
     test_relative_field_and_goal()
     test_level_calibration()
-    test_relative_gui_smoke()
+    test_guide()
+    test_studio_window()
     print("\nALL UNIT TESTS PASSED.")
